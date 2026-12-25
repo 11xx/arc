@@ -1340,9 +1340,6 @@ const CATCHUP_SERIES_LIMIT: usize = 5;
 /// Maximum number of closed host-owned T3 worktree residue rows shown inline
 /// in default `arc catchup` text output unless `--all` is passed.
 const CATCHUP_T3_RESIDUE_LIMIT: usize = 5;
-/// Maximum number of sibling registered projects inspected or rendered for
-/// cross-repo activity hints when the current project has no open changes.
-const CATCHUP_SIBLING_SCAN_LIMIT: usize = 32;
 const CATCHUP_SIBLING_RENDER_LIMIT: usize = 5;
 
 /// Closed change whose recorded host-owned T3 worktree path still exists on disk.
@@ -1412,7 +1409,7 @@ fn render_t3_checkout_residue(rows: &[T3CheckoutResidue], all: bool) {
     }
 }
 
-fn change_matches_exact_link(state: &ChangeState, current_link: &str) -> bool {
+pub(crate) fn change_matches_exact_link(state: &ChangeState, current_link: &str) -> bool {
     let matches = |link: Option<&str>| {
         link.is_some_and(|raw| crate::host::t3::exact_session_link_matches(raw, current_link))
     };
@@ -1539,136 +1536,8 @@ fn mark_current_thread_in_journal_json(
     }
 }
 
-fn render_journal_preview_current_thread(
-    journal_val: &serde_json::Value,
-    cap: usize,
-    matches: &BTreeSet<String>,
-) {
-    if let Some(pins) = journal_val["pins"].as_array().filter(|a| !a.is_empty()) {
-        println!("pins ({}):", pins.len());
-        for pin in pins {
-            let file = pin["file"].as_str().unwrap_or("");
-            let label = pin["label"]
-                .as_str()
-                .or_else(|| pin["topic"].as_str())
-                .unwrap_or("");
-            println!("  {file}  {label}");
-        }
-    }
-    if let Some(lanes) = journal_val["lanes"].as_array().filter(|a| !a.is_empty()) {
-        println!("active lanes ({}):", lanes.len());
-        for lane in lanes {
-            let topic = lane["topic"].as_str().unwrap_or("");
-            let harness = lane["owner"]["harness"].as_str().unwrap_or("");
-            let session = lane["owner"]["session"].as_str().unwrap_or("");
-            let state = lane["state"].as_str().unwrap_or("");
-            println!("  {topic}  {harness}/{session}  {state}");
-        }
-    }
-    if let Some(workbenches) = journal_val["workbenches"]
-        .as_array()
-        .filter(|a| !a.is_empty())
-    {
-        println!("open workbenches ({}):", workbenches.len());
-        if let Some(wb) = workbenches.first() {
-            let name = wb["name"].as_str().unwrap_or("");
-            let purpose = wb["purpose"].as_str().unwrap_or("");
-            println!("  {name}  {purpose}");
-        }
-        if workbenches.len() > 1 {
-            println!("  (+{} more: arc catchup --all)", workbenches.len() - 1);
-        }
-    }
-    if let Some(questions) = journal_val["open_questions"]
-        .as_array()
-        .filter(|a| !a.is_empty())
-    {
-        println!("questions awaiting settlement ({}):", questions.len());
-        for question in questions {
-            let qid = question["question"].as_str().unwrap_or("");
-            let topic = question["topic"].as_str().unwrap_or("");
-            let heading = question["heading"].as_str().unwrap_or("");
-            println!("  {qid}  {topic}  {heading}");
-        }
-        println!("  `arc journal questions` for the options, `journal answer` to settle one");
-    }
-    for (key, label) in [
-        ("memories", "memories"),
-        ("global_memories", "global memories"),
-    ] {
-        if let Some(mems) = journal_val[key].as_array().filter(|a| !a.is_empty()) {
-            println!("{label} ({}):", mems.len());
-            for mem in mems.iter().take(2) {
-                let file = mem["file"].as_str().unwrap_or("");
-                let heading = mem["heading"]
-                    .as_str()
-                    .or_else(|| mem["topic"].as_str())
-                    .unwrap_or("");
-                println!("  {file}  {heading}");
-            }
-            if mems.len() > 2 {
-                println!("  (+{} more: arc catchup --all)", mems.len() - 2);
-            }
-        }
-    }
-    let dir = journal_val["dir"].as_str().unwrap_or("");
-    let open = journal_val["open"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let later = journal_val["later"].as_array().map(Vec::len).unwrap_or(0);
-    let feature_requests = journal_val["feature_requests"]
-        .as_array()
-        .map(Vec::len)
-        .unwrap_or(0);
-    let feedback = journal_val["feedback"]
-        .as_array()
-        .map(Vec::len)
-        .unwrap_or(0);
-    let pending = journal_val["pending"].as_array().map(Vec::len).unwrap_or(0);
-    println!("journal: {dir}");
-    if open.is_empty() && later == 0 && feature_requests == 0 && feedback == 0 && pending == 0 {
-        println!("  (none)");
-        return;
-    }
-    let mut counts = format!(
-        "{} open, {later} later, {feature_requests} feature-request",
-        open.len()
-    );
-    if feedback > 0 {
-        counts.push_str(&format!(", {feedback} feedback"));
-    }
-    if pending > 0 {
-        counts.push_str(&format!(", {pending} pending transition"));
-    }
-    println!("  {counts}");
-    let mut ordered: Vec<&serde_json::Value> = open.iter().collect();
-    ordered.sort_by_key(|entry| {
-        let is_current = entry["file"]
-            .as_str()
-            .is_some_and(|file| matches.contains(file));
-        !is_current
-    });
-    let shown = ordered.len().min(cap);
-    for entry in ordered.iter().take(shown) {
-        let file = entry["file"].as_str().unwrap_or("");
-        let kind = entry["kind"].as_str().unwrap_or("");
-        let heading = entry["heading"]
-            .as_str()
-            .or_else(|| entry["topic"].as_str())
-            .unwrap_or("");
-        let mark = if matches.contains(file) {
-            " [this thread]"
-        } else {
-            ""
-        };
-        println!("  {file}  {kind}  {heading}{mark}");
-    }
-    let omitted = open.len().saturating_sub(shown);
-    if omitted > 0 {
-        println!("  (+{omitted} more open)");
-    }
-    println!("  full queue: arc journal open");
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1676,6 +1545,10 @@ struct SiblingActivityRow {
     project: String,
     anchor: String,
     open_changes: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    thread_open_changes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thread_handoffs: Vec<String>,
 }
 
 /// Resolve a checkout's Git common dir purely from `.git` metadata without
@@ -1729,7 +1602,10 @@ fn project_root_no_spawn(start: &Path) -> PathBuf {
     }
 }
 
-fn sibling_ledger_root_no_spawn(cfg: &crate::config::Config, anchor: &Path) -> Option<PathBuf> {
+pub(crate) fn sibling_ledger_root_no_spawn(
+    cfg: &crate::config::Config,
+    anchor: &Path,
+) -> Option<PathBuf> {
     if let Some(common) = git_common_dir_no_spawn(anchor) {
         return Some(crate::store::Store::root_for_common_dir(cfg, &common));
     }
@@ -1738,16 +1614,32 @@ fn sibling_ledger_root_no_spawn(cfg: &crate::config::Config, anchor: &Path) -> O
         .map(|root| root.join(crate::config::path_slug(anchor)))
 }
 
-/// Best-effort scan for open changes in sibling registered projects sharing the
-/// same parent directory. Runs only when the current project has zero open
-/// changes, spawns zero `git` subprocesses, and respects sandbox confinement.
-/// Also collects any per-change unreadable warnings from scanned siblings so
-/// `catchup` can fold or prefix them instead of emitting raw stderr lines.
+fn sort_sibling_activity_rows(rows: &mut [SiblingActivityRow]) {
+    rows.sort_by(|a, b| {
+        let a_thread = a.thread_open_changes > 0 || !a.thread_handoffs.is_empty();
+        let b_thread = b.thread_open_changes > 0 || !b.thread_handoffs.is_empty();
+        b_thread
+            .cmp(&a_thread)
+            .then_with(|| b.thread_open_changes.cmp(&a.thread_open_changes))
+            .then_with(|| b.thread_handoffs.len().cmp(&a.thread_handoffs.len()))
+            .then_with(|| b.open_changes.cmp(&a.open_changes))
+            .then_with(|| a.project.cmp(&b.project))
+    });
+}
+
+/// Best-effort scan for open changes and `[this thread]` handoffs in sibling
+/// registered projects sharing the same parent directory. When no active T3
+/// thread link is present, runs only when the current project has zero open
+/// changes; when `current_t3_link` is set, always scans all reachable siblings
+/// so `[this thread]` cross-project work surfaces ahead of non-thread siblings.
+/// Spawns zero `git` subprocesses and respects sandbox confinement.
 fn collect_sibling_activity(
     ctx: &Ctx,
     states: &BTreeMap<String, ChangeState>,
+    current_t3_link: Option<&str>,
 ) -> (Vec<SiblingActivityRow>, Vec<(String, Vec<String>)>) {
-    if states.values().any(|state| state.closure.is_none()) {
+    let current_has_open = states.values().any(|state| state.closure.is_none());
+    if current_has_open && current_t3_link.is_none() {
         return (Vec::new(), Vec::new());
     }
     let current_root = crate::config::resolved(&project_root_no_spawn(&ctx.cwd));
@@ -1764,11 +1656,7 @@ fn collect_sibling_activity(
     };
     let mut rows = Vec::new();
     let mut sibling_warnings = Vec::new();
-    let mut scanned = 0usize;
     for project in discovery.projects {
-        if scanned >= CATCHUP_SIBLING_SCAN_LIMIT {
-            break;
-        }
         if !project.reachable || project.retired.is_some() {
             continue;
         }
@@ -1782,41 +1670,57 @@ fn collect_sibling_activity(
         if resolved_anchor == current_root || resolved_anchor.parent() != Some(parent) {
             continue;
         }
-        scanned += 1;
-        let Some(ledger_root) = sibling_ledger_root_no_spawn(&cfg, anchor) else {
-            continue;
-        };
-        if !crate::config::admits_path(&current_root, &ledger_root) {
-            continue;
+        let mut open_changes = 0usize;
+        let mut thread_open_changes = 0usize;
+        if let Some(ledger_root) = sibling_ledger_root_no_spawn(&cfg, anchor) {
+            if crate::config::admits_path(&current_root, &ledger_root) {
+                if let Ok(Some(sibling_store)) =
+                    crate::store::Store::open_at_for(&ledger_root, anchor)
+                {
+                    if let Ok((sibling_states, warnings)) =
+                        sibling_store.readable_orientation_states_with_warnings_shared()
+                    {
+                        if !warnings.is_empty() {
+                            sibling_warnings.push((project.label(), (*warnings).clone()));
+                        }
+                        for state in sibling_states.values().filter(|s| s.closure.is_none()) {
+                            open_changes += 1;
+                            if current_t3_link
+                                .is_some_and(|link| change_matches_exact_link(state, link))
+                            {
+                                thread_open_changes += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let Ok(Some(sibling_store)) = crate::store::Store::open_at_for(&ledger_root, anchor) else {
-            continue;
+        let thread_handoffs: Vec<String> = current_t3_link
+            .map(|link| {
+                crate::journal::unconsumed_thread_handoffs_in(&project.journal_dir, link)
+                    .into_iter()
+                    .map(|(file, _)| file)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let has_thread_activity = thread_open_changes > 0 || !thread_handoffs.is_empty();
+        let include = if current_has_open {
+            has_thread_activity
+        } else {
+            open_changes > 0 || has_thread_activity
         };
-        let Ok((sibling_states, warnings)) =
-            sibling_store.readable_orientation_states_with_warnings_shared()
-        else {
-            continue;
-        };
-        if !warnings.is_empty() {
-            sibling_warnings.push((project.label(), (*warnings).clone()));
-        }
-        let open_changes = sibling_states
-            .values()
-            .filter(|state| state.closure.is_none())
-            .count();
-        if open_changes > 0 {
+        if include {
             rows.push(SiblingActivityRow {
                 project: project.label(),
                 anchor: anchor.display().to_string(),
                 open_changes,
+                thread_open_changes,
+                thread_handoffs,
             });
         }
     }
-    rows.sort_by(|a, b| {
-        b.open_changes
-            .cmp(&a.open_changes)
-            .then_with(|| a.project.cmp(&b.project))
-    });
+    sort_sibling_activity_rows(&mut rows);
     (rows, sibling_warnings)
 }
 
@@ -1868,10 +1772,22 @@ fn render_sibling_activity(rows: &[SiblingActivityRow], all: bool) {
     } else {
         "sibling projects"
     };
+    if total_open == 0 {
+        println!(
+            "sibling activity ({} {proj_word} with unconsumed handoffs in this thread; arc workspace backlog --here):",
+            rows.len()
+        );
+        render_sibling_activity_rows(rows, all);
+        return;
+    }
     println!(
         "sibling activity ({total_open} open across {} {proj_word} — arc workspace backlog --here):",
         rows.len()
     );
+    render_sibling_activity_rows(rows, all);
+}
+
+fn render_sibling_activity_rows(rows: &[SiblingActivityRow], all: bool) {
     let shown = if all {
         rows.len()
     } else {
@@ -1883,11 +1799,27 @@ fn render_sibling_activity(rows: &[SiblingActivityRow], all: bool) {
         } else {
             "changes"
         };
-        println!("  {}: {} open {word}", row.project, row.open_changes);
+        let mut extras = Vec::new();
+        if row.thread_open_changes > 0 {
+            extras.push(format!("{} in this thread", row.thread_open_changes));
+        }
+        if let Some(latest_handoff) = row.thread_handoffs.first() {
+            extras.push(format!("handoff {latest_handoff}"));
+        }
+        if extras.is_empty() {
+            println!("  {}: {} open {word}", row.project, row.open_changes);
+        } else {
+            println!(
+                "  {}: {} open {word} ({}) [this thread]",
+                row.project,
+                row.open_changes,
+                extras.join(", ")
+            );
+        }
     }
     let omitted = rows.len().saturating_sub(shown);
     if omitted > 0 {
-        println!("  (+{omitted} more — arc workspace backlog --here)");
+        println!("  (+{omitted} more: arc workspace backlog --here)");
     }
 }
 
@@ -1938,25 +1870,36 @@ fn render_disposition(disposition: &crate::commands::disposition::DispositionEvi
             println!("    next: {}", row.suggested_commands.join(" | "));
         }
     }
+    let mut shown_artifacts = 0usize;
     for row in &disposition.artifacts {
         if shown >= cap {
             break;
         }
         shown += 1;
-        let claimed = if row.claimed { "yes" } else { "no" };
-        println!(
-            "  {} {}: age {}d, claimed {claimed}",
-            row.kind, row.file, row.age_days
-        );
+        shown_artifacts += 1;
+        let title = row
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("  {t}"))
+            .unwrap_or_default();
+        let mut meta = vec![
+            format!("{}d", row.age_days),
+            if row.claimed { "claimed" } else { "unclaimed" }.to_string(),
+        ];
         if !row.supersession_candidates.is_empty() {
-            println!(
-                "    cited by integrated: {}",
+            meta.push(format!(
+                "cited by {}",
                 row.supersession_candidates.join(", ")
-            );
+            ));
         }
-        if !row.suggested_commands.is_empty() {
-            println!("    next: {}", row.suggested_commands.join(" | "));
-        }
+        println!("  {}  {}{title} ({})", row.kind, row.file, meta.join(", "));
+    }
+    if shown_artifacts > 0 {
+        println!(
+            "  artifact actions: arc claim <file> | arc journal consume <file> --outcome done|superseded"
+        );
     }
     let omitted = total.saturating_sub(shown);
     if omitted > 0 {
@@ -1971,37 +1914,108 @@ fn parse_scan_bound_error(line: &str) -> Option<(&str, &str)> {
     Some((harness, count))
 }
 
-fn render_session_discovery_errors(errors: &[String], all: bool) {
+fn format_session_discovery_errors(errors: &[String], all: bool) -> Vec<String> {
     if all {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
         for error in errors {
-            println!("  sessions: {error}");
+            if seen.insert(error.as_str()) {
+                out.push(format!("  sessions: {error}"));
+            }
         }
-        return;
+        return out;
     }
+    let mut seen_bounds: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut bounds: Vec<String> = Vec::new();
+    let mut seen_other: BTreeSet<&str> = BTreeSet::new();
     let mut other: Vec<&str> = Vec::new();
     for error in errors {
         if let Some((harness, count)) = parse_scan_bound_error(error) {
-            bounds.push(format!("{harness}: {count}"));
-        } else {
+            if seen_bounds.insert((harness, count)) {
+                bounds.push(format!("{harness}: {count}"));
+            }
+        } else if seen_other.insert(error.as_str()) {
             other.push(error.as_str());
         }
     }
+    let mut out = Vec::new();
     if !bounds.is_empty() {
-        println!(
+        out.push(format!(
             "  sessions: scan bound reached ({}); ranking may omit older sessions",
             bounds.join(", ")
-        );
+        ));
     }
     for error in other {
-        println!("  sessions: {error}");
+        out.push(format!("  sessions: {error}"));
     }
+    out
+}
+
+fn render_session_discovery_errors(errors: &[String], all: bool) {
+    for line in format_session_discovery_errors(errors, all) {
+        println!("{line}");
+    }
+}
+
+fn is_substantive_session(row: &crate::session_store::RecentSession) -> bool {
+    row.has_recorded_activity
+        || row.journal_items > 0
+        || !row.handoffs.is_empty()
+        || !row.conclusions.is_empty()
+        || row.workbench_acts > 0
+}
+
+/// Select the sessions displayed in `arc catchup` text output.
+///
+/// In default non-`--all` mode, hides the invoking session and reserves at
+/// least `limit.saturating_sub(1)` slots (when available) for substantive
+/// sessions so bursts of 0-item recording-only subagents cannot evict prior
+/// lead sessions.
+fn select_displayed_sessions(
+    recent_sessions: &[crate::session_store::RecentSession],
+    limit: usize,
+    all: bool,
+) -> Vec<&crate::session_store::RecentSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if all {
+        return recent_sessions.iter().take(limit).collect();
+    }
+    let candidates: Vec<&crate::session_store::RecentSession> = recent_sessions
+        .iter()
+        .filter(|row| !row.current && !row.is_brand_new_invoking())
+        .collect();
+    let substantive_count = candidates
+        .iter()
+        .filter(|row| is_substantive_session(row))
+        .count();
+    let reserve = limit.saturating_sub(1).max(1).min(limit);
+    let max_non_substantive = limit.saturating_sub(substantive_count.min(reserve));
+    let mut selected = Vec::with_capacity(limit.min(candidates.len()));
+    let mut non_substantive_taken = 0usize;
+    for row in candidates {
+        if selected.len() >= limit {
+            break;
+        }
+        if is_substantive_session(row) {
+            selected.push(row);
+        } else if non_substantive_taken < max_non_substantive {
+            selected.push(row);
+            non_substantive_taken += 1;
+        }
+    }
+    selected
 }
 
 #[derive(Serialize)]
 struct CatchupSession<'a> {
     #[serde(flatten)]
     session: &'a crate::session_store::RecentSession,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_journal_write: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_session_activity: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     t3_delegates: Option<&'a crate::host::t3::T3DelegateAdvisory>,
 }
@@ -2065,14 +2079,16 @@ pub fn catchup(
 ) -> Result<i32> {
     let unowned_limit = limit.unwrap_or(if all { 10 } else { 1 });
     let limit = limit.unwrap_or(10);
-    // In default text output, a brand-new recording-only invoking session is
-    // omitted so the predecessor session takes slot #1; fetch one extra slot so
-    // the requested number of predecessor sessions remains available.
+    // In default text output, widen the discovery pool before ranking so
+    // hiding the invoking session and reserving slots for substantive sessions
+    // still have enough candidates to fill `sessions`.
     let fetch_sessions = if !json && !all && sessions > 0 {
-        sessions.saturating_add(1)
+        sessions.saturating_mul(6).max(30)
     } else {
         sessions
     };
+    // Pure env + exact recorded session_link comparison: zero sqlite3 reads.
+    let current_t3_link = crate::host::t3::current_t3_session_link(ctx.session_link.as_deref());
     // Recordings are discovered while the ledger and journal are read: the
     // scan needs only the checkout. A sandbox points discovery's environment
     // at its own roots, which is process-wide, so there it runs in turn.
@@ -2156,7 +2172,8 @@ pub fn catchup(
                     &crate::commands::fork::checkouts(&forks),
                 )
             });
-            let (sibling_activity, sibling_warnings) = collect_sibling_activity(ctx, &states);
+            let (sibling_activity, sibling_warnings) =
+                collect_sibling_activity(ctx, &states, current_t3_link.as_deref());
             (
                 forks,
                 unowned,
@@ -2218,13 +2235,36 @@ pub fn catchup(
         })?,
         None => crate::journal::recent_sessions(ctx, fetch_sessions)?,
     };
+    let displayed_sessions = select_displayed_sessions(&recent_sessions, sessions, all);
     let t3_delegates = if sessions > 0 && !recent_sessions.is_empty() {
-        crate::host::t3::catchup_delegates(&recent_sessions, &states)
+        if json {
+            crate::host::t3::catchup_delegates(&recent_sessions, &states)
+        } else {
+            let owned_displayed: Vec<crate::session_store::RecentSession> = displayed_sessions
+                .iter()
+                .map(|row| (*row).clone())
+                .collect();
+            crate::host::t3::catchup_delegates(&owned_displayed, &states)
+        }
     } else {
         BTreeMap::new()
     };
-    // Pure env + exact recorded session_link comparison: zero sqlite3 reads.
-    let current_t3_link = crate::host::t3::current_t3_session_link(ctx.session_link.as_deref());
+    let current_thread_t3_advisory = if !json && sessions > 0 && current_t3_link.is_some() {
+        crate::host::t3::active_delegates_for_thread_link(ctx.session_link.as_deref(), &states)
+    } else {
+        None
+    };
+    let mut active_delegate_changes: BTreeSet<String> = BTreeSet::new();
+    for advisory in t3_delegates
+        .values()
+        .chain(current_thread_t3_advisory.iter())
+    {
+        for delegate in &advisory.active_delegates {
+            if let Some(change_id) = &delegate.matched_change {
+                active_delegate_changes.insert(change_id.clone());
+            }
+        }
+    }
     let current_thread_changes: BTreeSet<String> = match current_t3_link.as_deref() {
         Some(link) => states
             .values()
@@ -2252,7 +2292,7 @@ pub fn catchup(
         .map(crate::gate_suspension::in_force_on)
         .transpose()?
         .unwrap_or_default();
-    let disposition = crate::commands::disposition::collect(
+    let disposition = crate::commands::disposition::collect_with_active_delegates(
         &ctx.cwd,
         has_git,
         &states,
@@ -2260,6 +2300,7 @@ pub fn catchup(
             .as_ref()
             .map(crate::journal::Orientation::open_entries)
             .unwrap_or(&[]),
+        &active_delegate_changes,
         chrono::Utc::now(),
     );
     let intake = intake.finish();
@@ -2276,9 +2317,17 @@ pub fn catchup(
         }
         let json_sessions: Vec<CatchupSession<'_>> = recent_sessions
             .iter()
-            .map(|row| CatchupSession {
-                t3_delegates: t3_delegates.get(&(row.harness.clone(), row.session.clone())),
-                session: row,
+            .map(|row| {
+                let differs = match (row.last_journal_write, row.last_activity) {
+                    (Some(jw), Some(act)) => jw.timestamp() != act.timestamp(),
+                    _ => false,
+                };
+                CatchupSession {
+                    t3_delegates: t3_delegates.get(&(row.harness.clone(), row.session.clone())),
+                    last_journal_write: row.last_journal_write,
+                    last_session_activity: differs.then_some(row.last_activity).flatten(),
+                    session: row,
+                }
             })
             .collect();
         let mut ledger_json = has_git.then(|| serde_json::to_value(&inbox)).transpose()?;
@@ -2351,25 +2400,42 @@ pub fn catchup(
             );
         }
     }
+    if let Ok(journal) = &journal {
+        if !current_thread_journal_files.is_empty() {
+            let thread_handoffs: Vec<&crate::journal::ArtifactEntry> = journal
+                .open_entries()
+                .iter()
+                .filter(|entry| {
+                    entry.kind.as_deref() == Some("handoff")
+                        && current_thread_journal_files.contains(&entry.file)
+                })
+                .take(3)
+                .collect();
+            if !thread_handoffs.is_empty() {
+                println!("this thread handoff (unconsumed):");
+                for entry in thread_handoffs {
+                    let heading = entry.heading.as_deref().unwrap_or(entry.topic.as_str());
+                    println!("  {}  {heading}", entry.file);
+                    println!("    read: arc journal show {}", entry.file);
+                }
+            }
+        }
+    }
     let review_queue = store
         .as_ref()
         .map(|store| collect_review_queue(store, &states))
         .transpose()?;
     // Keep the bounded handoff and journal previews ahead of the ledger:
     // even concise overlap summaries accumulate across many open changes.
-    let displayed_sessions: Vec<&crate::session_store::RecentSession> = recent_sessions
-        .iter()
-        .filter(|row| all || !row.is_brand_new_invoking())
-        .take(sessions)
-        .collect();
     println!("recent sessions ({}):", displayed_sessions.len());
+    let mut rendered_t3_threads: BTreeSet<&str> = BTreeSet::new();
     for row in &displayed_sessions {
         let id: String = row.session.chars().take(8).collect();
         let activity = row
             .last_activity
             .map(|activity| activity.to_rfc3339())
             .unwrap_or_else(|| "unknown".to_string());
-        let mark = if row.is_brand_new_invoking() {
+        let mark = if row.current {
             " [current]".to_string()
         } else if row.unfiled {
             " [unfiled]".to_string()
@@ -2436,9 +2502,22 @@ pub fn catchup(
             row.handoffs.len(),
             row.conclusions.len()
         );
+        if let (Some(jw), Some(act)) = (row.last_journal_write, row.last_activity) {
+            if jw.timestamp() != act.timestamp() {
+                println!(
+                    "    last journal write: {} (session activity: {})",
+                    jw.to_rfc3339(),
+                    act.to_rfc3339()
+                );
+            }
+        }
         println!("    session: {}", row.session);
         if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
+            rendered_t3_threads.insert(advisory.thread_id.as_str());
             println!("    {}", advisory.catchup_line());
+            for line in advisory.catchup_active_lines() {
+                println!("      {line}");
+            }
         }
         let open_supersedes = !row.recent_artifacts.is_empty()
             && ((row.handoffs.is_empty() && row.conclusions.is_empty())
@@ -2457,7 +2536,7 @@ pub fn catchup(
             }
             if row.recent_artifacts.len() > shown {
                 println!(
-                    "    (+{} more — arc catchup --all)",
+                    "    (+{} more: arc catchup --all)",
                     row.recent_artifacts.len() - shown
                 );
             }
@@ -2469,7 +2548,7 @@ pub fn catchup(
                     println!("    {}", format_artifact(file));
                 }
                 if files.len() > shown {
-                    println!("    (+{} more — arc catchup --all)", files.len() - shown);
+                    println!("    (+{} more: arc catchup --all)", files.len() - shown);
                 }
             }
             if all && !open_supersedes && !row.recent_artifacts.is_empty() {
@@ -2479,32 +2558,19 @@ pub fn catchup(
             }
         }
     }
-    render_session_discovery_errors(&session_discovery_errors, all);
-    let render_journal = |preview| match &journal {
-        Ok(journal) => {
-            if let Some(cap) = preview {
-                if !current_thread_journal_files.is_empty() {
-                    if let Ok(journal_val) = serde_json::to_value(journal) {
-                        let has_open_match = journal_val["open"].as_array().is_some_and(|arr| {
-                            arr.iter().any(|entry| {
-                                entry["file"]
-                                    .as_str()
-                                    .is_some_and(|f| current_thread_journal_files.contains(f))
-                            })
-                        });
-                        if has_open_match && journal_val["project_journal_error"].is_null() {
-                            render_journal_preview_current_thread(
-                                &journal_val,
-                                cap,
-                                &current_thread_journal_files,
-                            );
-                            return;
-                        }
-                    }
-                }
+    if let Some(advisory) = &current_thread_t3_advisory {
+        if !rendered_t3_threads.contains(advisory.thread_id.as_str()) {
+            println!("  this thread {}", advisory.catchup_line());
+            for line in advisory.catchup_active_lines() {
+                println!("    {line}");
             }
-            journal.render(preview);
         }
+    }
+    render_session_discovery_errors(&session_discovery_errors, all);
+    let thread_files =
+        (!current_thread_journal_files.is_empty()).then_some(&current_thread_journal_files);
+    let render_journal = |preview| match &journal {
+        Ok(journal) => journal.render_with_thread(preview, thread_files),
         Err(error) => println!("journal: unavailable ({error:#})"),
     };
     if !all {
@@ -2799,7 +2865,11 @@ pub(crate) fn catchup_thread(
                     with_delegates,
                 )
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
-                (Some(proj), local_env, true, false, None)
+                let trunc_note = proj.truncated.then(|| {
+                    "T3 provider session list reached the projection query limit; results may be partial"
+                        .to_string()
+                });
+                (Some(proj), local_env, true, false, trunc_note)
             }
             crate::host::t3::ThreadStorePlan::RemoteExactOnly { local_env } => (
                 None,
@@ -3187,5 +3257,99 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
                 .join(", ");
             println!("  series {}  {title} via {via}", item.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_store::RecentSession;
+
+    #[test]
+    fn session_discovery_errors_deduplicate_identical_scan_bounds() {
+        let errors = vec![
+            "antigravity: incomplete session coverage after 48 candidates; ranking may omit sessions outside the backend scan bound".to_string(),
+            "antigravity: incomplete session coverage after 48 candidates; ranking may omit sessions outside the backend scan bound".to_string(),
+            "codex: incomplete session coverage after 12 candidates; ranking may omit sessions outside the backend scan bound".to_string(),
+        ];
+        let compact = format_session_discovery_errors(&errors, false);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(
+            compact[0],
+            "  sessions: scan bound reached (antigravity: 48, codex: 12); ranking may omit older sessions"
+        );
+        let expanded = format_session_discovery_errors(&errors, true);
+        assert_eq!(expanded.len(), 2);
+    }
+
+    #[test]
+    fn select_displayed_sessions_hides_invoking_and_reserves_substantive_slots() {
+        let mut invoking = RecentSession::new("antigravity", "invoking-lead");
+        invoking.current = true;
+        invoking.journal_items = 1;
+        invoking.has_recorded_activity = true;
+
+        let mut rows = vec![invoking];
+        for i in 0..4 {
+            let sub = RecentSession::new("antigravity", &format!("subagent-{i}"));
+            rows.push(sub);
+        }
+        for i in 0..5 {
+            let mut lead = RecentSession::new("codex", &format!("prior-lead-{i}"));
+            lead.journal_items = 2;
+            lead.has_recorded_activity = true;
+            rows.push(lead);
+        }
+
+        let displayed = select_displayed_sessions(&rows, 5, false);
+        assert_eq!(displayed.len(), 5);
+        assert!(displayed.iter().all(|r| !r.current));
+        let substantive: Vec<&str> = displayed
+            .iter()
+            .filter(|r| is_substantive_session(r))
+            .map(|r| r.session.as_str())
+            .collect();
+        assert_eq!(
+            substantive,
+            vec![
+                "prior-lead-0",
+                "prior-lead-1",
+                "prior-lead-2",
+                "prior-lead-3"
+            ]
+        );
+
+        let expanded = select_displayed_sessions(&rows, 5, true);
+        assert_eq!(expanded[0].session, "invoking-lead");
+    }
+
+    #[test]
+    fn sibling_activity_sorts_current_thread_siblings_ahead_of_larger_non_thread_siblings() {
+        let mut rows = vec![
+            SiblingActivityRow {
+                project: "busy-other".to_string(),
+                anchor: "/code/busy-other".to_string(),
+                open_changes: 9,
+                thread_open_changes: 0,
+                thread_handoffs: Vec::new(),
+            },
+            SiblingActivityRow {
+                project: "rotulus".to_string(),
+                anchor: "/code/rotulus".to_string(),
+                open_changes: 1,
+                thread_open_changes: 1,
+                thread_handoffs: vec!["20261225T000000Z-sync-handoff.md".to_string()],
+            },
+            SiblingActivityRow {
+                project: "handoff-only".to_string(),
+                anchor: "/code/handoff-only".to_string(),
+                open_changes: 0,
+                thread_open_changes: 0,
+                thread_handoffs: vec!["20261225T000000Z-note-handoff.md".to_string()],
+            },
+        ];
+        sort_sibling_activity_rows(&mut rows);
+        let order: Vec<&str> = rows.iter().map(|r| r.project.as_str()).collect();
+        assert_eq!(order, vec!["rotulus", "handoff-only", "busy-other"]);
     }
 }

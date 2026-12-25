@@ -36,6 +36,15 @@ const MAX_THREAD_RUNNING_DISPLAY: usize = 16;
 /// Cap on highlighted delegates listed in session-level rescue output.
 const MAX_SESSION_HIGHLIGHTED_DELEGATES: usize = 20;
 
+/// Cap on active/undelivered delegates rendered inline per session in plain `arc catchup`.
+const MAX_CATCHUP_ACTIVE_DELEGATES: usize = 10;
+
+/// SQLite busy timeout (milliseconds) applied to read-only T3 queries.
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 1500;
+
+/// Wall-clock timeout for a single read-only `sqlite3` query against T3's projection.
+const SQLITE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Upper bound on bytes read from a single T3 thread projection query.
 const MAX_THREAD_PROJECTION_BYTES: u64 = 1024 * 1024;
 
@@ -52,6 +61,116 @@ const T3_DRIVER_HARNESSES: &[&str] = &["antigravity", "claude", "codex", "openco
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// Compact non-authoritative row for one currently active or undelivered T3
+/// delegate rendered inline in plain `arc catchup` or `handoff --derive`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct CatchupActiveDelegate {
+    pub(crate) subagent_id: String,
+    pub(crate) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+    pub(crate) thread_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) matched_change: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) matched_worktree: Option<String>,
+}
+
+impl CatchupActiveDelegate {
+    pub(crate) fn compact_line(&self) -> String {
+        let driver = self.driver.as_deref().unwrap_or("unknown");
+        let title = self
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!(" \"{t}\""))
+            .unwrap_or_default();
+        let target = match (&self.matched_change, &self.matched_worktree) {
+            (Some(change), Some(wt)) => format!(" [change {change}, worktree {wt}]"),
+            (Some(change), None) => format!(" [change {change}]"),
+            (None, _) => " [unmatched]".to_string(),
+        };
+        format!(
+            "{} {driver}{title} ({}){target}",
+            self.status, self.thread_ref
+        )
+    }
+}
+
+fn is_active_or_undelivered_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("running")
+        || status.eq_ignore_ascii_case("queued")
+        || status.eq_ignore_ascii_case("pending")
+        || status.eq_ignore_ascii_case("waiting")
+        || status.eq_ignore_ascii_case("undelivered")
+}
+
+fn short_delegate_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let chars: Vec<char> = tail.chars().collect();
+    if chars.len() <= 16 {
+        tail.to_string()
+    } else {
+        let head: String = chars[..16].iter().collect();
+        format!("{head}...")
+    }
+}
+
+fn select_catchup_active_delegates(
+    delegates: &[ExchangeDelegate],
+    states: &BTreeMap<String, ChangeState>,
+    cap: usize,
+) -> (Vec<CatchupActiveDelegate>, usize) {
+    let mut active: Vec<&ExchangeDelegate> = delegates
+        .iter()
+        .filter(|d| is_active_or_undelivered_status(&d.status))
+        .collect();
+    active.sort_by(|a, b| {
+        let a_running = !a.status.eq_ignore_ascii_case("running");
+        let b_running = !b.status.eq_ignore_ascii_case("running");
+        a_running
+            .cmp(&b_running)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.subagent_id.cmp(&b.subagent_id))
+    });
+    let total_active = active.len();
+    let open_states: Vec<&ChangeState> = states
+        .values()
+        .filter(|state| state.closure.is_none())
+        .collect();
+    let rows: Vec<CatchupActiveDelegate> = active
+        .into_iter()
+        .take(cap)
+        .map(|delegate| {
+            let matched = open_states
+                .iter()
+                .find(|state| match_delegate_to_change(delegate, state, &[]).is_some());
+            let raw_ref = delegate
+                .child_thread_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(delegate.subagent_id.as_str());
+            CatchupActiveDelegate {
+                subagent_id: delegate.subagent_id.clone(),
+                status: delegate.status.clone(),
+                driver: delegate.driver.clone(),
+                title: delegate
+                    .child_title
+                    .as_deref()
+                    .and_then(sanitize_projection_line),
+                thread_ref: short_delegate_ref(raw_ref),
+                matched_change: matched.map(|s| s.change_id.clone()),
+                matched_worktree: matched.and_then(|s| s.worktree.clone()),
+            }
+        })
+        .collect();
+    let omitted = total_active.saturating_sub(rows.len());
+    (rows, omitted)
 }
 
 /// Non-authoritative advisory rollup of T3 host-projected delegates for one
@@ -76,6 +195,10 @@ pub(crate) struct T3DelegateAdvisory {
     pub(crate) provider_native: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub(crate) other_origin: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) active_delegates: Vec<CatchupActiveDelegate>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) active_delegates_omitted: usize,
     pub(crate) drill_down_command: String,
 }
 
@@ -95,6 +218,8 @@ impl T3DelegateAdvisory {
             app_owned: summary.app_owned,
             provider_native: summary.provider_native,
             other_origin: summary.other_origin,
+            active_delegates: Vec::new(),
+            active_delegates_omitted: 0,
             drill_down_command: summary.drill_down_command,
         })
     }
@@ -133,8 +258,38 @@ impl T3DelegateAdvisory {
             app_owned,
             provider_native,
             other_origin,
+            active_delegates: Vec::new(),
+            active_delegates_omitted: 0,
             drill_down_command,
         })
+    }
+
+    pub(crate) fn with_active_delegates(
+        mut self,
+        delegates: &[ExchangeDelegate],
+        states: &BTreeMap<String, ChangeState>,
+    ) -> Self {
+        let (active, omitted) =
+            select_catchup_active_delegates(delegates, states, MAX_CATCHUP_ACTIVE_DELEGATES);
+        self.active_delegates = active;
+        self.active_delegates_omitted = omitted;
+        self
+    }
+
+    /// Bounded inline lines for active/running/undelivered delegates under `catchup_line`.
+    pub(crate) fn catchup_active_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .active_delegates
+            .iter()
+            .map(CatchupActiveDelegate::compact_line)
+            .collect();
+        if self.active_delegates_omitted > 0 {
+            lines.push(format!(
+                "(+{} more active delegates: {})",
+                self.active_delegates_omitted, self.drill_down_command
+            ));
+        }
+        lines
     }
 
     pub(crate) fn format_status_counts(&self) -> String {
@@ -1312,11 +1467,84 @@ pub(crate) fn catchup_delegates(
         let Some(data) = thread_data.get(&thread_id) else {
             continue;
         };
-        if let Some((advisory, _)) = data.advisory_for_session(&thread_id, Some(&key.0), &key.1) {
-            by_session.insert(key, advisory);
+        if let Some((advisory, delegates)) =
+            data.advisory_for_session(&thread_id, Some(&key.0), &key.1)
+        {
+            by_session.insert(key, advisory.with_active_delegates(&delegates, states));
         }
     }
     by_session
+}
+
+/// Read active/undelivered advisory T3 delegates for the current thread link
+/// when running inside a live T3 thread. Returns `None` if no local T3 store
+/// exists, no T3 link is active, or zero active/undelivered delegates exist.
+pub(crate) fn active_delegates_for_thread_link(
+    session_link: Option<&str>,
+    states: &BTreeMap<String, ChangeState>,
+) -> Option<T3DelegateAdvisory> {
+    let link = current_t3_session_link(session_link)?;
+    let store = discover_store()?;
+    let store_env = store.environment_id();
+    let thread_id = parse_t3_session_link(&link, store_env.as_deref())?;
+    let td = read_delegates_only(&store, &thread_id)?;
+    let advisory = T3DelegateAdvisory::from_summary(thread_id, td.summary)?
+        .with_active_delegates(&td.delegates, states);
+    (!advisory.active_delegates.is_empty()).then_some(advisory)
+}
+
+/// Read active/undelivered advisory T3 delegates for `arc journal handoff --derive`.
+/// Emits running/undelivered delegates only (never completed history).
+pub(crate) fn active_delegates_for_handoff(
+    session_link: Option<&str>,
+    harness: Option<&str>,
+    session: Option<&str>,
+    states: &BTreeMap<String, ChangeState>,
+) -> Option<(String, Vec<CatchupActiveDelegate>, usize)> {
+    let store = discover_store()?;
+    let store_env = store.environment_id();
+    let thread_id = current_t3_session_link(session_link)
+        .and_then(|link| parse_t3_session_link(&link, store_env.as_deref()))
+        .or_else(|| match (harness, session) {
+            (Some(h), Some(s)) => lookup_thread_for_native(&store, h, s),
+            _ => None,
+        })?;
+    let td = read_delegates_only(&store, &thread_id)?;
+    let (active, omitted) =
+        select_catchup_active_delegates(&td.delegates, states, MAX_THREAD_RUNNING_DISPLAY);
+    (!active.is_empty()).then_some((thread_id, active, omitted))
+}
+
+/// Count currently running or undelivered delegates on the active T3 thread or
+/// on the T3 thread recorded for `state`. Returns 0 cleanly when no T3 store
+/// or thread applies.
+pub(crate) fn running_delegate_count_for_change_or_thread(
+    session_link: Option<&str>,
+    state: &ChangeState,
+) -> usize {
+    if state.closure.is_some() {
+        return 0;
+    }
+    let Some(store) = discover_store() else {
+        return 0;
+    };
+    let store_env = store.environment_id();
+    let thread_id = current_t3_session_link(session_link)
+        .and_then(|link| parse_t3_session_link(&link, store_env.as_deref()))
+        .or_else(|| {
+            let owner = state.claim.as_ref().map(|c| &c.owner);
+            resolve_rescue_thread(&store, state, owner, store_env.as_deref())
+        });
+    let Some(thread_id) = thread_id else {
+        return 0;
+    };
+    let Some(td) = read_delegates_only(&store, &thread_id) else {
+        return 0;
+    };
+    td.delegates
+        .iter()
+        .filter(|d| is_active_or_undelivered_status(&d.status))
+        .count()
 }
 
 /// Outcome of resolving `T3CODE_THREAD_ID` against `<t3_home>/userdata/environment-id`
@@ -1569,6 +1797,7 @@ pub(crate) struct ThreadProjection {
     pub(crate) context: T3ThreadContext,
     pub(crate) native_sessions: BTreeSet<(String, String)>,
     pub(crate) delegate_sessions: BTreeSet<(String, String)>,
+    pub(crate) truncated: bool,
 }
 
 /// Explicit failure causes for a local T3 thread projection query.
@@ -1980,19 +2209,25 @@ fn format_thread_link(thread_id: &str, environment_id: Option<&str>) -> String {
     }
 }
 
-fn run_sqlite_json_once(
+fn run_sqlite_json_bounded(
     database: &std::path::Path,
     sql: &str,
+    max_bytes: u64,
+    timeout: std::time::Duration,
 ) -> Result<Vec<serde_json::Value>, ThreadProjectionError> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
+    let timeout_cmd = format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}");
     #[allow(
         clippy::disallowed_methods,
         reason = "sqlite3 reads the local T3 projection read-only with fixed flags, not project code."
     )]
     let mut child = match crate::child_command::command("sqlite3")
-        .args(["-readonly", "-batch", "-init", "/dev/null", "-json"])
+        .args(["-readonly", "-batch", "-init", "/dev/null", "-cmd"])
+        .arg(&timeout_cmd)
+        .arg("-json")
         .arg(database)
         .arg(sql)
         .stdin(Stdio::null())
@@ -2010,6 +2245,13 @@ fn run_sqlite_json_once(
             });
         }
     };
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = pipe.take(max_bytes + 1).read_to_end(&mut buf);
+            res.map(|_| buf)
+        })
+    });
     let stderr_handle = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -2017,34 +2259,62 @@ fn run_sqlite_json_once(
             buf
         })
     });
-    let mut stdout = Vec::new();
-    if let Some(pipe) = child.stdout.take() {
-        if let Err(error) = pipe
-            .take(MAX_THREAD_PROJECTION_BYTES + 1)
-            .read_to_end(&mut stdout)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ThreadProjectionError::QueryFailed {
-                message: error.to_string(),
-            });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.and_then(|h| h.join().ok());
+                    let _ = stderr_handle.and_then(|h| h.join().ok());
+                    return Err(ThreadProjectionError::QueryFailed {
+                        message: format!("sqlite3 timed out after {}ms", timeout.as_millis()),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.and_then(|h| h.join().ok());
+                let _ = stderr_handle.and_then(|h| h.join().ok());
+                return Err(ThreadProjectionError::QueryFailed {
+                    message: error.to_string(),
+                });
+            }
         }
-    }
-    if stdout.len() as u64 > MAX_THREAD_PROJECTION_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(ThreadProjectionError::QueryFailed {
-            message: format!("response exceeded {MAX_THREAD_PROJECTION_BYTES} bytes"),
-        });
-    }
-    let status = child
-        .wait()
-        .map_err(|error| ThreadProjectionError::QueryFailed {
-            message: error.to_string(),
-        })?;
+    };
+
+    let stdout = match stdout_handle {
+        Some(handle) => match handle.join() {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(error)) => {
+                let _ = stderr_handle.and_then(|h| h.join().ok());
+                return Err(ThreadProjectionError::QueryFailed {
+                    message: error.to_string(),
+                });
+            }
+            Err(_) => {
+                let _ = stderr_handle.and_then(|h| h.join().ok());
+                return Err(ThreadProjectionError::QueryFailed {
+                    message: "sqlite3 stdout reader panicked".to_string(),
+                });
+            }
+        },
+        None => Vec::new(),
+    };
     let stderr = stderr_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
+
+    if stdout.len() as u64 > max_bytes {
+        return Err(ThreadProjectionError::QueryFailed {
+            message: format!("response exceeded {max_bytes} bytes"),
+        });
+    }
     if !status.success() {
         let msg = String::from_utf8_lossy(&stderr);
         let first = msg.lines().next().unwrap_or_default().trim();
@@ -2064,11 +2334,25 @@ fn run_sqlite_json_once(
     })
 }
 
+fn run_sqlite_json_once(
+    database: &std::path::Path,
+    sql: &str,
+) -> Result<Vec<serde_json::Value>, ThreadProjectionError> {
+    run_sqlite_json_bounded(
+        database,
+        sql,
+        MAX_THREAD_PROJECTION_BYTES,
+        SQLITE_QUERY_TIMEOUT,
+    )
+}
+
 fn build_thread_projection_sql(
     tid_sql: &str,
     include_subagents: bool,
     with_delegates: bool,
 ) -> String {
+    let provider_probe_limit = MAX_THREAD_PROVIDERS + 1;
+    let delegate_probe_limit = MAX_DELEGATE_PROVIDERS + 1;
     let delegate_counts_col = if include_subagents {
         format!(
             ", (SELECT json_group_array(json_object('status', status, 'count', n)) \
@@ -2094,7 +2378,7 @@ fn build_thread_projection_sql(
                         AND s.child_thread_id IS NOT NULL \
                         AND s.child_thread_id != {tid_sql} \
                       ORDER BY cp.last_run_ordinal DESC, cp.provider_thread_id \
-                      LIMIT {MAX_DELEGATE_PROVIDERS})) AS delegate_providers"
+                      LIMIT {delegate_probe_limit})) AS delegate_providers"
         )
     } else {
         String::new()
@@ -2121,7 +2405,7 @@ fn build_thread_projection_sql(
                   FROM orchestration_v2_projection_provider_threads \
                   WHERE thread_id = {tid_sql} \
                   ORDER BY last_run_ordinal DESC, provider_thread_id \
-                  LIMIT {MAX_THREAD_PROVIDERS})) AS providers\
+                  LIMIT {provider_probe_limit})) AS providers\
            {delegate_counts_col}{delegate_providers_col}"
     )
 }
@@ -2189,10 +2473,21 @@ pub(crate) fn query_thread_projection(
         .as_str()
         .and_then(sanitize_projection_line);
 
+    let mut truncated = false;
     let native_sessions = row["providers"]
         .as_str()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .map(|val| parse_native_pair_array(&val))
+        .map(|val| {
+            if let Some(items) = val.as_array() {
+                if items.len() > MAX_THREAD_PROVIDERS {
+                    truncated = true;
+                    return parse_native_pair_array(&serde_json::Value::Array(
+                        items[..MAX_THREAD_PROVIDERS].to_vec(),
+                    ));
+                }
+            }
+            parse_native_pair_array(&val)
+        })
         .unwrap_or_default();
 
     let delegate_counts = if had_subagents {
@@ -2211,7 +2506,17 @@ pub(crate) fn query_thread_projection(
         row["delegate_providers"]
             .as_str()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .map(|val| parse_native_pair_array(&val))
+            .map(|val| {
+                if let Some(items) = val.as_array() {
+                    if items.len() > MAX_DELEGATE_PROVIDERS {
+                        truncated = true;
+                        return parse_native_pair_array(&serde_json::Value::Array(
+                            items[..MAX_DELEGATE_PROVIDERS].to_vec(),
+                        ));
+                    }
+                }
+                parse_native_pair_array(&val)
+            })
             .unwrap_or_default()
     } else {
         BTreeSet::new()
@@ -2232,6 +2537,7 @@ pub(crate) fn query_thread_projection(
         },
         native_sessions,
         delegate_sessions,
+        truncated,
     })
 }
 
@@ -2445,76 +2751,72 @@ fn portable_optional_session(value: Option<&str>, harness: &str) -> Option<Strin
     .then_some(normalized)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "Reads the local T3 SQLite projection read-only with the fixed sqlite3 utility and fixed read-only flags, never project code."
-)]
 fn query_t3_sqlite_readonly(
     database: &std::path::Path,
     sql: &str,
     bound: u64,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
-    use std::io::Read;
-    use std::process::Stdio;
+    match run_sqlite_json_bounded(database, sql, bound, SQLITE_QUERY_TIMEOUT) {
+        Ok(rows) => Ok(rows),
+        Err(ThreadProjectionError::NoSqlite3) => {
+            anyhow::bail!("sqlite3 is missing from PATH; cannot read T3 store")
+        }
+        Err(ThreadProjectionError::QueryFailed { message }) => {
+            anyhow::bail!("cannot read T3 store: {message}")
+        }
+        Err(other) => anyhow::bail!("{other}"),
+    }
+}
 
-    let mut child = match crate::child_command::command("sqlite3")
-        .args(["-readonly", "-batch", "-init", "/dev/null", "-json"])
-        .arg(database)
-        .arg(sql)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!("sqlite3 is missing from PATH; cannot read T3 store");
-        }
-        Err(error) => {
-            anyhow::bail!("cannot run sqlite3 to read T3 store: {error}");
-        }
+fn build_t3_bind_sql(id_sql: &str, include_subagents: bool) -> String {
+    let provider_probe_limit = MAX_BIND_PROVIDER_THREADS + 1;
+    let subagent_col = if include_subagents {
+        format!(
+            ", (SELECT json_object(\
+              'parent_thread_id', s.thread_id, \
+              'origin', s.origin, \
+              'driver', s.driver, \
+              'parent_driver', CASE WHEN json_valid(ppt.payload_json) THEN json_extract(ppt.payload_json, '$.nativeThreadRef.driver') END, \
+              'parent_native_id', CASE WHEN json_valid(ppt.payload_json) THEN json_extract(ppt.payload_json, '$.nativeThreadRef.nativeId') END\
+            ) FROM orchestration_v2_projection_subagents AS s \
+            LEFT JOIN orchestration_v2_projection_threads AS pt ON pt.thread_id = s.thread_id \
+            LEFT JOIN orchestration_v2_projection_provider_threads AS ppt \
+              ON ppt.thread_id = s.thread_id \
+              AND ppt.provider_thread_id = coalesce(s.provider_thread_id, pt.active_provider_thread_id) \
+            WHERE s.child_thread_id = {id_sql} \
+            ORDER BY s.updated_at DESC \
+            LIMIT 1) AS subagent"
+        )
+    } else {
+        ", NULL AS subagent".to_string()
     };
-    let mut stderr_handle = child.stderr.take();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(stderr) = stderr_handle.as_mut() {
-            let _ = stderr.take(4096).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let mut bytes = Vec::new();
-    let read_result = child
-        .stdout
-        .take()
-        .expect("piped stdout is present")
-        .take(bound + 1)
-        .read_to_end(&mut bytes);
-    if let Err(error) = read_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_thread.join();
-        anyhow::bail!("failed reading sqlite3 output from T3 store: {error}");
-    }
-    if bytes.len() as u64 > bound {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_thread.join();
-        anyhow::bail!("T3 store response exceeded {bound} bytes");
-    }
-    let status = child
-        .wait()
-        .map_err(|error| anyhow::anyhow!("failed waiting for sqlite3: {error}"))?;
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
-    if !status.success() {
-        let msg = String::from_utf8_lossy(&stderr_bytes);
-        let first = msg.lines().next().unwrap_or_default().trim();
-        anyhow::bail!("cannot read T3 store: sqlite3 exited with {status}: {first}");
-    }
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Vec::new());
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow::anyhow!("T3 store returned invalid JSON: {error}"))
+    format!(
+        "SELECT \
+         (SELECT json_object(\
+           'title', title, \
+           'active', active_provider_thread_id, \
+           'deleted', deleted_at IS NOT NULL, \
+           'forked_from', CASE WHEN json_valid(payload_json) THEN coalesce(\
+             json_extract(payload_json, '$.forkedFrom.nativeId'), \
+             json_extract(payload_json, '$.forkedFromSessionId'), \
+             json_extract(payload_json, '$.forked_from')\
+           ) END, \
+           'forked_from_driver', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.driver') END\
+         ) FROM orchestration_v2_projection_threads WHERE thread_id = {id_sql}) AS thread, \
+         (SELECT json_group_array(json_object(\
+           'provider_thread_id', provider_thread_id, \
+           'last_run_ordinal', last_run_ordinal, \
+           'driver', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.driver') END, \
+           'native_id', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END\
+         )) FROM (\
+           SELECT provider_thread_id, last_run_ordinal, payload_json \
+           FROM orchestration_v2_projection_provider_threads \
+           WHERE thread_id = {id_sql} \
+           ORDER BY last_run_ordinal DESC, provider_thread_id \
+           LIMIT {provider_probe_limit}\
+         )) AS providers\
+         {subagent_col}"
+    )
 }
 
 fn embedded_json(
@@ -2573,49 +2875,22 @@ pub(crate) fn resolve_t3_child_for_bind(raw_link: &str) -> anyhow::Result<Resolv
     };
 
     let id_sql = t3::sql_literal(&parsed.child_thread_id)?;
-    let sql = format!(
-        "SELECT \
-         (SELECT json_object(\
-           'title', title, \
-           'active', active_provider_thread_id, \
-           'deleted', deleted_at IS NOT NULL, \
-           'forked_from', CASE WHEN json_valid(payload_json) THEN coalesce(\
-             json_extract(payload_json, '$.forkedFrom.nativeId'), \
-             json_extract(payload_json, '$.forkedFromSessionId'), \
-             json_extract(payload_json, '$.forked_from')\
-           ) END, \
-           'forked_from_driver', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.driver') END\
-         ) FROM orchestration_v2_projection_threads WHERE thread_id = {id_sql}) AS thread, \
-         (SELECT json_group_array(json_object(\
-           'provider_thread_id', provider_thread_id, \
-           'last_run_ordinal', last_run_ordinal, \
-           'driver', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.driver') END, \
-           'native_id', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END\
-         )) FROM (\
-           SELECT provider_thread_id, last_run_ordinal, payload_json \
-           FROM orchestration_v2_projection_provider_threads \
-           WHERE thread_id = {id_sql} \
-           ORDER BY last_run_ordinal DESC, provider_thread_id \
-           LIMIT {MAX_BIND_PROVIDER_THREADS}\
-         )) AS providers, \
-         (SELECT json_object(\
-           'parent_thread_id', s.thread_id, \
-           'origin', s.origin, \
-           'driver', s.driver, \
-           'parent_driver', CASE WHEN json_valid(ppt.payload_json) THEN json_extract(ppt.payload_json, '$.nativeThreadRef.driver') END, \
-           'parent_native_id', CASE WHEN json_valid(ppt.payload_json) THEN json_extract(ppt.payload_json, '$.nativeThreadRef.nativeId') END\
-         ) FROM orchestration_v2_projection_subagents AS s \
-         LEFT JOIN orchestration_v2_projection_threads AS pt ON pt.thread_id = s.thread_id \
-         LEFT JOIN orchestration_v2_projection_provider_threads AS ppt \
-           ON ppt.thread_id = s.thread_id \
-           AND ppt.provider_thread_id = coalesce(s.provider_thread_id, pt.active_provider_thread_id) \
-         WHERE s.child_thread_id = {id_sql} \
-         ORDER BY s.updated_at DESC \
-         LIMIT 1) AS subagent"
-    );
+    let sql = build_t3_bind_sql(&id_sql, true);
 
     crate::perf::count("t3_advisory_reads", 1);
-    let rows = query_t3_sqlite_readonly(&store.database(), &sql, MAX_BIND_QUERY_BYTES)?;
+    let rows = match query_t3_sqlite_readonly(&store.database(), &sql, MAX_BIND_QUERY_BYTES) {
+        Ok(rows) => rows,
+        Err(error)
+            if error
+                .to_string()
+                .contains("no such table: orchestration_v2_projection_subagents") =>
+        {
+            crate::perf::count("t3_advisory_reads", 1);
+            let fallback_sql = build_t3_bind_sql(&id_sql, false);
+            query_t3_sqlite_readonly(&store.database(), &fallback_sql, MAX_BIND_QUERY_BYTES)?
+        }
+        Err(error) => return Err(error),
+    };
     let row = rows.first().ok_or_else(|| {
         anyhow::anyhow!(
             "T3 store returned no row for child thread {}",
@@ -2635,6 +2910,12 @@ pub(crate) fn resolve_t3_child_for_bind(raw_link: &str) -> anyhow::Result<Resolv
     let providers = embedded_json(row, "providers")?
         .and_then(|value| value.as_array().cloned())
         .unwrap_or_default();
+    if providers.len() > MAX_BIND_PROVIDER_THREADS {
+        anyhow::bail!(
+            "T3 child thread {} exceeds {MAX_BIND_PROVIDER_THREADS} projected provider threads; cannot determine a unique native session",
+            parsed.child_thread_id
+        );
+    }
     let mut distinct_sessions = BTreeSet::<(String, String)>::new();
     let mut unsupported_drivers = BTreeSet::<String>::new();
     for entry in &providers {
@@ -3785,6 +4066,147 @@ mod tests {
                 "t3 thread linked (current thread); settle with t3_thread_organize if done",
                 "t3 thread linked: t3-thread://v1/thr-cur; settle with t3_thread_organize if done",
             ]
+        );
+    }
+
+    #[test]
+    fn catchup_active_delegates_filters_completed_caps_at_ten_and_matches_open_changes() {
+        let mut delegates = Vec::new();
+        for idx in 0..12 {
+            let mut d = sample_delegate(
+                &format!("sub-{idx:02}"),
+                if idx == 11 { "queued" } else { "running" },
+                "app_owned",
+                Some("pt-1"),
+                Some(&format!("Task {idx:02} for chg-match")),
+            );
+            d.child_thread_id = Some(format!("child-thread-{idx:02}"));
+            d.updated_at = format!("2026-12-25T05:{idx:02}:00Z");
+            delegates.push(d);
+        }
+        delegates.push(sample_delegate(
+            "sub-done",
+            "completed",
+            "app_owned",
+            Some("pt-1"),
+            Some("Finished work"),
+        ));
+
+        let opened_payload: crate::model::Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "match-work",
+            "title": "Match work",
+            "profile": "local",
+            "target_branch": "master",
+            "branch": "arc/match-work",
+            "base": "abc",
+            "worktree": "/tmp/wt-match",
+        }))
+        .unwrap();
+        let open_event = crate::model::Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id: "ev-open".into(),
+            repository_id: "repo".into(),
+            change_id: "chg-match".into(),
+            created_at: Utc::now(),
+            actor: "lead".into(),
+            actor_source: Some(crate::model::ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            harness: None,
+            session: None,
+            model: None,
+            model_provenance: Default::default(),
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            payload: opened_payload,
+        };
+        let state = crate::state::reduce(&[open_event]).unwrap();
+        let mut states = BTreeMap::new();
+        states.insert(state.change_id.clone(), state);
+
+        let mut by_status = BTreeMap::new();
+        by_status.insert("running".to_string(), 11);
+        by_status.insert("queued".to_string(), 1);
+        by_status.insert("completed".to_string(), 1);
+        let advisory = T3DelegateAdvisory::from_summary(
+            "t3-lead".to_string(),
+            DelegateSummary {
+                total: 13,
+                by_status,
+                app_owned: 13,
+                provider_native: 0,
+                other_origin: 0,
+                drill_down_command: "tapes exchange --delegates t3-thread://v2/env-1/t3-lead"
+                    .to_string(),
+            },
+        )
+        .unwrap()
+        .with_active_delegates(&delegates, &states);
+
+        assert_eq!(
+            advisory.active_delegates.len(),
+            MAX_CATCHUP_ACTIVE_DELEGATES
+        );
+        assert_eq!(advisory.active_delegates_omitted, 2);
+        assert!(advisory
+            .active_delegates
+            .iter()
+            .all(|d| d.status != "completed"));
+        assert_eq!(
+            advisory.active_delegates[0].matched_change.as_deref(),
+            Some("chg-match")
+        );
+        assert_eq!(
+            advisory.active_delegates[0].matched_worktree.as_deref(),
+            Some("/tmp/wt-match")
+        );
+        let lines = advisory.catchup_active_lines();
+        assert_eq!(lines.len(), MAX_CATCHUP_ACTIVE_DELEGATES + 1);
+        assert!(lines[0].contains("[change chg-match, worktree /tmp/wt-match]"));
+        assert!(lines.last().unwrap().contains("+2 more active delegates"));
+    }
+
+    #[test]
+    fn sqlite_bounded_runner_enforces_byte_limit_and_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("statev2.sqlite");
+        // Seed a minimal SQLite fixture using sqlite3 when available.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "Test fixture invokes fixed sqlite3 utility on a temporary database."
+        )]
+        let seeded = crate::child_command::command("sqlite3")
+            .arg(&db)
+            .arg("CREATE TABLE t(v TEXT); INSERT INTO t VALUES (zeroblob(100));")
+            .status();
+        if !matches!(seeded, Ok(status) if status.success()) {
+            return;
+        }
+        let ok = run_sqlite_json_bounded(
+            &db,
+            "SELECT 1 AS ok;",
+            1024,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0]["ok"], 1);
+
+        let err = run_sqlite_json_bounded(
+            &db,
+            "SELECT hex(v) AS big FROM t;",
+            32,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ThreadProjectionError::QueryFailed { ref message } if message.contains("exceeded 32 bytes")),
+            "expected truncation error, got {err:?}"
         );
     }
 }

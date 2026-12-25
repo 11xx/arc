@@ -927,6 +927,17 @@ pub(crate) fn catchup_change(
         return Ok(());
     }
 
+    if let Some(link) = crate::host::t3::current_t3_session_link(ctx.session_link.as_deref()) {
+        let thread_handoffs = journal::unconsumed_thread_handoffs(&ctx.cwd, &link);
+        for (file, heading) in thread_handoffs.iter().take(3) {
+            match heading.as_deref().filter(|h| !h.trim().is_empty()) {
+                Some(title) => println!("Handoff [this thread]: {file}  {title}"),
+                None => println!("Handoff [this thread]: {file}"),
+            }
+            println!("  read: arc journal show {file}");
+        }
+    }
+
     let report = &status.report;
     let patchset = report
         .latest_patchset
@@ -973,10 +984,36 @@ pub(crate) fn catchup_change(
         Some(false) => "clean",
         None => "unknown",
     };
+    let active_thread_delegates =
+        if state.closure.is_none() && report.worktree_dirty == Some(true) && report.claim.is_none()
+        {
+            let from_report = report
+                .t3_delegates
+                .as_ref()
+                .map_or(0, |advisory| advisory.running_count);
+            if from_report > 0 {
+                from_report
+            } else {
+                crate::host::t3::running_delegate_count_for_change_or_thread(
+                    ctx.session_link.as_deref(),
+                    &state,
+                )
+            }
+        } else {
+            0
+        };
     let claim = match &report.claim {
         Some(claim) => format!(
             "{} via {}/{} ({})",
             claim.owner.actor, claim.owner.harness, claim.owner.session, claim.stage
+        ),
+        None if active_thread_delegates > 0 => format!(
+            "unclaimed (advisory: {active_thread_delegates} active thread {} running; may still be writing)",
+            if active_thread_delegates == 1 {
+                "delegate"
+            } else {
+                "delegates"
+            }
         ),
         None => "unclaimed".to_string(),
     };
@@ -1101,7 +1138,14 @@ pub(crate) fn catchup_change(
         println!("Blockers: {}", blockers.join("; "));
     }
 
-    println!("Next step: {}", crate::render::next_step(report));
+    let next_step = crate::render::next_step(report);
+    if active_thread_delegates > 0 && next_step.contains("snapshot") {
+        println!(
+            "Next step: {next_step} (advisory: active thread delegates are running and may still be writing to this worktree)"
+        );
+    } else {
+        println!("Next step: {next_step}");
+    }
     if !report.kept.is_empty() {
         println!("Kept context:");
         for kept in &report.kept {

@@ -332,7 +332,7 @@ impl ExecutorRoleArg {
     }
 }
 
-/// CLI spelling of delivery export scope (`arc export --scope`).
+/// CLI spelling of delivery export scope (`arc replica bundle export --scope`).
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum ExportScopeArg {
     ChangeClosure,
@@ -3683,7 +3683,7 @@ enum Cmd {
     ///
     /// Recent activity without filed artifacts or a naming handoff/conclusion is marked
     /// unfiled. Filing counts include direct writes and published transition successors,
-    /// with import and spool provenance. Stale filings name the `journal filed` query;
+    /// with import and spool provenance. Stale filings name the `arc journal list --filed` query;
     /// plain reads record no activity. Project memories precede global memory titles with
     /// their ages in days; bodies are read on demand with journal show --global. An
     /// unavailable journal carries its own warning, including global_memory_error or
@@ -3773,7 +3773,7 @@ enum Cmd {
         #[arg(long, requires = "thread")]
         with_delegates: bool,
         /// Without --startup, render the project journal orientation view (same
-        /// read-only journal catchup view). With --startup, inspect one
+        /// read-only journal orientation view). With --startup, inspect one
         /// bare local journal filename including archived evidence
         #[arg(
             long,
@@ -7106,6 +7106,7 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
         .is_some_and(|message| message.get_flag("list"));
     let reads_only = (commands::READ_ONLY_COMMANDS.contains(&path.as_str())
         && !concurrent_measurement)
+        || path == "journal workbench show"
         || forge_observe_example
         || feedback_list
         || progress_add_dry_run

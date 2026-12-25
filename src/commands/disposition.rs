@@ -78,6 +78,8 @@ pub struct SupersessionCandidate {
 pub struct ArtifactDisposition {
     pub file: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub age_days: u64,
     pub claimed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -314,11 +316,27 @@ impl<'a> GitCache<'a> {
 
 /// Collect bounded, non-authoritative disposition evidence for open changes and
 /// open actionable journal `todo`/`handoff` artifacts.
+#[cfg(test)]
 pub(crate) fn collect(
     cwd: &Path,
     has_git: bool,
     states: &BTreeMap<String, ChangeState>,
     open_artifacts: &[crate::journal::ArtifactEntry],
+    now: DateTime<Utc>,
+) -> DispositionEvidence {
+    let empty = BTreeSet::new();
+    collect_with_active_delegates(cwd, has_git, states, open_artifacts, &empty, now)
+}
+
+/// Collect bounded, non-authoritative disposition evidence while suppressing
+/// destructive cleanup suggestions for changes with live claims or active
+/// thread delegates.
+pub(crate) fn collect_with_active_delegates(
+    cwd: &Path,
+    has_git: bool,
+    states: &BTreeMap<String, ChangeState>,
+    open_artifacts: &[crate::journal::ArtifactEntry],
+    active_delegate_changes: &BTreeSet<String>,
     now: DateTime<Utc>,
 ) -> DispositionEvidence {
     let mut integrated: Vec<&ChangeState> = states
@@ -345,7 +363,9 @@ pub(crate) fn collect(
 
     let mut changes = Vec::new();
     for state in states.values().filter(|state| state.closure.is_none()) {
-        if let Some(row) = evaluate_change(state, &integrated, &mut cache, now) {
+        let has_active_delegate = active_delegate_changes.contains(&state.change_id);
+        if let Some(row) = evaluate_change(state, &integrated, &mut cache, has_active_delegate, now)
+        {
             changes.push(row);
         }
     }
@@ -385,6 +405,7 @@ fn evaluate_change(
     state: &ChangeState,
     integrated: &[&ChangeState],
     cache: &mut GitCache<'_>,
+    has_active_delegate: bool,
     now: DateTime<Utc>,
 ) -> Option<ChangeDisposition> {
     let last_activity = change_last_activity(state);
@@ -465,7 +486,10 @@ fn evaluate_change(
                 .iter()
                 .all(|reason| reason.starts_with("overlapping paths"))
     });
-    let allow_cleanup_suggestion = !worktree_dirty && !(age_days == 0 && top_is_path_overlap_only);
+    let allow_cleanup_suggestion = liveness != "live"
+        && !has_active_delegate
+        && !worktree_dirty
+        && !(age_days == 0 && top_is_path_overlap_only);
 
     let mut suggested_commands = Vec::new();
     if allow_cleanup_suggestion {
@@ -735,9 +759,17 @@ fn evaluate_artifact(
         ));
     }
 
+    let title = entry
+        .heading
+        .as_deref()
+        .map(crate::render::one_line)
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(entry.topic.clone()));
+
     Some(ArtifactDisposition {
         file: entry.file.clone(),
         kind: kind.to_string(),
+        title,
         age_days,
         claimed,
         supersession_candidates,
@@ -1157,5 +1189,64 @@ mod tests {
             .suggested_commands
             .iter()
             .any(|cmd| cmd == "arc close chg-cherry --abandoned --cleanup"));
+
+        // An active delegate or live claim suppresses destructive cleanup suggestions.
+        let mut active_delegates = BTreeSet::new();
+        active_delegates.insert("chg-cherry".to_string());
+        let with_delegate =
+            collect_with_active_delegates(&root, true, &states, &[], &active_delegates, now);
+        let delegate_row = with_delegate
+            .changes
+            .iter()
+            .find(|c| c.change_id == "chg-cherry")
+            .unwrap();
+        assert!(
+            !delegate_row
+                .suggested_commands
+                .iter()
+                .any(|cmd| cmd.contains("--abandoned --cleanup")),
+            "active delegate must suppress cleanup suggestion: {:?}",
+            delegate_row.suggested_commands
+        );
+
+        let mut claimed_open = open_state(
+            "chg-cherry",
+            "arc/cherry",
+            "release",
+            &b0,
+            Some(&wt),
+            now - chrono::Duration::days(1),
+        );
+        claimed_open.claim = Some(crate::state::ClaimState {
+            claim_id: "clm-live".into(),
+            owner: crate::state::ClaimIdentity {
+                actor: "lead".into(),
+                harness: "codex".into(),
+                session: "sess-1".into(),
+            },
+            ttl_seconds: 3600,
+            stage_budgets: BTreeMap::new(),
+            claimed_at: now,
+            last_activity_at: now,
+            progress: None,
+            displaced: None,
+        });
+        let mut live_states = BTreeMap::new();
+        live_states.insert(claimed_open.change_id.clone(), claimed_open);
+        let live_ev = collect(&root, true, &live_states, &[], now);
+        let live_row = live_ev
+            .changes
+            .iter()
+            .find(|c| c.change_id == "chg-cherry")
+            .unwrap();
+        assert_eq!(live_row.claim_liveness, "live");
+        assert!(
+            !live_row
+                .suggested_commands
+                .iter()
+                .any(|cmd| cmd.contains("--abandoned --cleanup")),
+            "live claim must suppress cleanup suggestion: {:?}",
+            live_row.suggested_commands
+        );
     }
 }

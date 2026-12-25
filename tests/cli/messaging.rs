@@ -1357,8 +1357,8 @@ fn catchup_omits_brand_new_recording_only_invoking_session_in_default_text() {
     assert_eq!(cur_json["current"], true, "{cur_json}");
     assert!(pred_json.get("current").is_none(), "{pred_json}");
 
-    // Once the invoking session performs actual journal activity, default text
-    // includes it.
+    // Default text still hides the invoking session even after journal writes
+    // so prior lead sessions stay visible; `--all` includes it with `[current]`.
     repo.arc(&repo.root)
         .env("ARC_HARNESS", "claude")
         .env("ARC_SESSION", cur)
@@ -1374,10 +1374,23 @@ fn catchup_omits_brand_new_recording_only_invoking_session_in_default_text() {
             .args(["catchup", "--sessions", "5"]),
     );
     assert!(
-        after_write.contains("recent sessions (2):"),
+        after_write.contains("recent sessions (1):"),
         "{after_write}"
     );
-    assert!(after_write.contains(cur), "{after_write}");
+    assert!(!after_write.contains(cur), "{after_write}");
+    assert!(after_write.contains(pred), "{after_write}");
+    let after_write_all = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", cur)
+            .args(["catchup", "--sessions", "5", "--all"]),
+    );
+    assert!(
+        after_write_all.contains("recent sessions (2):"),
+        "{after_write_all}"
+    );
+    assert!(after_write_all.contains(cur), "{after_write_all}");
 }
 
 #[test]

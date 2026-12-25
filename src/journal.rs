@@ -1152,8 +1152,10 @@ pub enum JournalCmd {
         write: KindWrite,
         /// Prepend a `## State` section read from the repository: branch,
         /// head, distance from the change's target, dirty or clean, the
-        /// worktree, the change and its claim, open queue depth, and the
-        /// installed Arc build and primary repository head. Confirmed local
+        /// worktree, the change and its claim, open queue depth, child changes
+        /// targeting the current branch, related sibling projects, active
+        /// advisory delegates (when in live T3 or `--include-delegates`), and
+        /// the installed Arc build and primary repository head. Confirmed local
         /// checkouts also record an advisory change and observed head for
         /// resume. Refused outside a Git repository
         #[arg(long)]
@@ -1168,6 +1170,15 @@ pub enum JournalCmd {
         /// outcome `paused`)
         #[arg(long = "release-claims")]
         release_claims: bool,
+        /// Include a related sibling project in derived handoff state; repeat
+        /// for multiple projects (requires `--derive`)
+        #[arg(long = "related-project", value_name = "PROJECT", requires = "derive")]
+        related_project: Vec<String>,
+        /// Include a non-authoritative advisory list of running or undelivered
+        /// T3 delegates in derived handoff state (automatic inside a live T3
+        /// thread; requires `--derive`)
+        #[arg(long = "include-delegates", requires = "derive")]
+        include_delegates: bool,
     },
     /// Attach an advisory change and observed head to an unlinked local handoff
     ///
@@ -1686,6 +1697,9 @@ pub enum JournalCmd {
         /// (`1..N`) in first-delivery order (including settled slots)
         #[arg(long, value_name = "OPAQUE")]
         handle: Option<String>,
+        /// Include unanswered questions on consumed, archived, or relocated artifacts
+        #[arg(long = "include-closed")]
+        include_closed: bool,
         /// Emit structured JSON instead of text
         #[arg(long, conflicts_with = "html")]
         json: bool,
@@ -2782,6 +2796,8 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             derive,
             checkpoint,
             release_claims,
+            related_project,
+            include_delegates,
         } => handoff(
             ctx,
             write,
@@ -2789,6 +2805,8 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             checkpoint.as_deref(),
             release_claims,
             !global,
+            &related_project,
+            include_delegates,
         ),
         JournalCmd::LinkHandoff { file, change, head } => {
             handoffs::declare(ctx, &file, &change, &head)
@@ -3024,6 +3042,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
         ),
         JournalCmd::Questions {
             handle,
+            include_closed,
             json,
             html,
             out,
@@ -3040,7 +3059,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
                     _ => page::PrivateText::Refuse,
                 },
             });
-            questions(ctx, handle.as_deref(), json, html_output)
+            questions(ctx, handle.as_deref(), include_closed, json, html_output)
         }
         JournalCmd::Events { limit } => events(ctx, limit),
         JournalCmd::Open { kind, json } => open(ctx, kind, json),
@@ -7653,6 +7672,7 @@ fn standing_observed_rounds(amendments: &Amendments, pos_events: &[&JournalEvent
 ///
 /// A named checkpoint is resolved first too, so a name this repository does
 /// not record refuses before anything is written.
+#[allow(clippy::too_many_arguments)]
 fn handoff(
     ctx: &Ctx,
     write: KindWrite,
@@ -7660,12 +7680,14 @@ fn handoff(
     checkpoint: Option<&str>,
     release_claims: bool,
     scan_ledger: bool,
+    related_projects: &[String],
+    include_delegates: bool,
 ) -> Result<i32> {
     let checkpoint = checkpoint
         .map(|name| crate::commands::checkpoint_handoff_line(&ctx.cwd, name))
         .transpose()?;
     let (state, link) = if derive {
-        let (state, link) = derived_state(ctx, Utc::now())?;
+        let (state, link) = derived_state(ctx, Utc::now(), related_projects, include_delegates)?;
         (Some(state), link)
     } else {
         (None, None)
@@ -7818,7 +7840,176 @@ fn release_session_claims(ctx: &Ctx, scan_ledger: bool) -> Result<()> {
 /// being dropped, because an absent line is indistinguishable from a fact
 /// nobody thought to record. The section is Markdown to be scanned, one fact
 /// per line, and nothing here is meant to be parsed back.
-fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<(String, Option<handoffs::Link>)> {
+fn derived_child_changes_markdown(
+    cwd: &Path,
+    current_branch: &str,
+    states: &BTreeMap<String, ChangeState>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let mut children: Vec<&ChangeState> = states
+        .values()
+        .filter(|state| state.closure.is_none() && state.target_branch == current_branch)
+        .collect();
+    if children.is_empty() {
+        return None;
+    }
+    children.sort_by(|a, b| a.change_id.cmp(&b.change_id));
+    let mut out = format!("\n### Child changes targeting {current_branch}\n\n");
+    out.push_str("| Change | Branch | Worktree | Ahead/Behind | Tree | Claim |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    for state in children {
+        let ahead_behind = match (
+            gitio::ahead_count(cwd, current_branch, &state.branch).ok(),
+            gitio::ahead_count(cwd, &state.branch, current_branch).ok(),
+        ) {
+            (Some(ahead), Some(behind)) => format!("+{ahead}/-{behind}"),
+            _ => "unknown".to_string(),
+        };
+        let (wt_display, tree_display) = match state.worktree.as_deref() {
+            Some(wt) if Path::new(wt).is_dir() => {
+                let tree = match gitio::is_clean(Path::new(wt)) {
+                    Ok(true) => "clean",
+                    Ok(false) => "dirty",
+                    Err(_) => "unknown",
+                };
+                (wt.to_string(), tree)
+            }
+            Some(wt) => (wt.to_string(), "missing"),
+            None => ("none".to_string(), "none"),
+        };
+        let claim = claim_label(state, now);
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` | {} | {} | {} |\n",
+            state.change_id, state.branch, wt_display, ahead_behind, tree_display, claim
+        ));
+    }
+    Some(out)
+}
+
+fn derived_related_projects_markdown(
+    worktree: &Path,
+    related_projects: &[String],
+    current_t3_link: Option<&str>,
+) -> Option<String> {
+    if related_projects.is_empty() && current_t3_link.is_none() {
+        return None;
+    }
+    let current_root = config::resolved(worktree);
+    let parent = current_root.parent()?;
+    let cfg = config::load().ok()?;
+    let mut gaps = Vec::new();
+    let discovery = crate::registry::scoped_journal_projects(&cfg, Some(parent), &mut gaps).ok()?;
+
+    let mut matched_explicit: BTreeSet<String> = BTreeSet::new();
+    let mut rows: Vec<(bool, String, String)> = Vec::new();
+    for project in discovery.projects {
+        if !project.reachable || project.retired.is_some() {
+            continue;
+        }
+        let Some(anchor) = project.anchor.as_deref() else {
+            continue;
+        };
+        if !config::admits_path(&current_root, anchor) {
+            continue;
+        }
+        let resolved_anchor = config::resolved(anchor);
+        if resolved_anchor == current_root || resolved_anchor.parent() != Some(parent) {
+            continue;
+        }
+        let label = project.label();
+        let anchor_name = anchor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let explicit_hit = related_projects.iter().find(|req| {
+            let trimmed = req.trim();
+            !trimmed.is_empty()
+                && (trimmed == label
+                    || trimmed == anchor_name
+                    || config::resolved(Path::new(trimmed)) == resolved_anchor)
+        });
+        if let Some(req) = explicit_hit {
+            matched_explicit.insert(req.trim().to_string());
+        }
+
+        let mut open_changes = 0usize;
+        let mut thread_open_changes = 0usize;
+        if let Some(ledger_root) =
+            crate::commands::messaging::sibling_ledger_root_no_spawn(&cfg, anchor)
+        {
+            if config::admits_path(&current_root, &ledger_root) {
+                if let Ok(Some(sibling_store)) = Store::open_at_for(&ledger_root, anchor) {
+                    if let Ok((sibling_states, _)) =
+                        sibling_store.readable_orientation_states_with_warnings_shared()
+                    {
+                        for state in sibling_states.values().filter(|s| s.closure.is_none()) {
+                            open_changes += 1;
+                            if current_t3_link.is_some_and(|link| {
+                                crate::commands::messaging::change_matches_exact_link(state, link)
+                            }) {
+                                thread_open_changes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let thread_handoffs = current_t3_link
+            .map(|link| unconsumed_thread_handoffs_in(&project.journal_dir, link))
+            .unwrap_or_default();
+
+        let is_thread_match = thread_open_changes > 0 || !thread_handoffs.is_empty();
+        if explicit_hit.is_none() && !is_thread_match {
+            continue;
+        }
+
+        let mut parts = vec![format!(
+            "{open_changes} open {}",
+            if open_changes == 1 {
+                "change"
+            } else {
+                "changes"
+            }
+        )];
+        if thread_open_changes > 0 {
+            parts.push(format!("{thread_open_changes} in this thread"));
+        }
+        if let Some((latest_handoff, _)) = thread_handoffs.first() {
+            parts.push(format!("unconsumed handoff: `{latest_handoff}`"));
+        }
+        let line = format!("- `{label}` (`{}`): {}", anchor.display(), parts.join(", "));
+        rows.push((is_thread_match, label, line));
+    }
+
+    for req in related_projects {
+        let trimmed = req.trim();
+        if !trimmed.is_empty() && !matched_explicit.contains(trimmed) {
+            rows.push((
+                false,
+                trimmed.to_string(),
+                format!("- `{trimmed}`: not found among reachable sibling projects"),
+            ));
+        }
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::from("\n### Related projects\n\n");
+    for (_, _, line) in rows {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn derived_state(
+    ctx: &Ctx,
+    now: DateTime<Utc>,
+    related_projects: &[String],
+    include_delegates: bool,
+) -> Result<(String, Option<handoffs::Link>)> {
     let cwd = ctx.cwd.as_path();
     let worktree = gitio::toplevel(cwd).map_err(|_| {
         anyhow::anyhow!(
@@ -7829,6 +8020,7 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<(String, Option<handof
 
     let subject = crate::context::startup::handoff_subject(cwd, &worktree);
     let change = subject.as_ref().map(|(_, state)| state);
+    let current_branch = gitio::current_branch(cwd).ok().flatten();
     let head = gitio::head_if_present(cwd)
         .ok()
         .flatten()
@@ -7848,6 +8040,11 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<(String, Option<handof
         Err(_) => None,
     };
     let open_items = journal_queue_depth(ctx);
+    let local_states: BTreeMap<String, ChangeState> = Store::resolve_root(cwd)
+        .ok()
+        .and_then(|root| Store::open_at_for(&root, cwd).ok().flatten())
+        .and_then(|store| store.readable_states().ok())
+        .unwrap_or_default();
 
     let mut section = format!(
         "## State (derived at {})\n\n",
@@ -7863,7 +8060,7 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<(String, Option<handof
         "repository",
         repository.as_ref().map(|path| path.display().to_string()),
     );
-    fact("branch", gitio::current_branch(cwd).ok().flatten());
+    fact("branch", current_branch.clone());
     fact(
         "head",
         head.as_deref().map(|head| short_revision(head).to_string()),
@@ -7915,12 +8112,111 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<(String, Option<handof
             }
         }
     }
+
+    if let Some(branch) = current_branch.as_deref() {
+        if let Some(table) = derived_child_changes_markdown(cwd, branch, &local_states, now) {
+            section.push_str(&table);
+        }
+    }
+
+    let current_t3_link = crate::host::t3::current_t3_session_link(ctx.session_link.as_deref());
+    if let Some(related) =
+        derived_related_projects_markdown(&worktree, related_projects, current_t3_link.as_deref())
+    {
+        section.push_str(&related);
+    }
+
+    if include_delegates || current_t3_link.is_some() {
+        let (caller_harness, caller_session) = identity(ctx);
+        if let Some((thread_id, active, omitted)) = crate::host::t3::active_delegates_for_handoff(
+            ctx.session_link.as_deref(),
+            caller_harness.as_deref(),
+            caller_session.as_deref(),
+            &local_states,
+        ) {
+            section.push_str("\n### Active delegates (advisory)\n\n");
+            section.push_str(&format!(
+                "Non-authoritative host projection (`basis: t3-projection`, `authoritative: false`, thread `{thread_id}`). Active or undelivered delegates only:\n\n"
+            ));
+            for delegate in &active {
+                section.push_str(&format!("- {}\n", delegate.compact_line()));
+            }
+            if omitted > 0 {
+                section.push_str(&format!("- (+{omitted} more active delegates)\n"));
+            }
+        }
+    }
+
     let link = subject.map(|(repository_id, state)| handoffs::Link {
         repository_id,
         change_id: state.change_id,
         observed_head: head,
     });
     Ok((section, link))
+}
+
+/// Unconsumed, non-archived, non-relocated handoff files in `dir` recorded on
+/// `current_link`, sorted newest first with their display headings.
+pub(crate) fn unconsumed_thread_handoffs_in(
+    dir: &Path,
+    current_link: &str,
+) -> Vec<(String, Option<String>)> {
+    let Ok(events) = read_events(dir) else {
+        return Vec::new();
+    };
+    let consumed = consumed_files(&events);
+    let (archived, relocated) = archived_and_relocated_files(&events);
+    let mut matched = BTreeSet::new();
+    for event in &events {
+        if !event.known() {
+            continue;
+        }
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        let Some((_, _, kind)) = parse_artifact_name(file) else {
+            continue;
+        };
+        if kind != JournalKind::Handoff.as_str() {
+            continue;
+        }
+        if consumed.contains(file)
+            || archived.contains(file)
+            || relocated.contains(file)
+            || !dir.join(file).is_file()
+        {
+            continue;
+        }
+        if event
+            .session_link
+            .as_deref()
+            .is_some_and(|raw| crate::host::t3::exact_session_link_matches(raw, current_link))
+        {
+            matched.insert(file.to_string());
+        }
+    }
+    let mut out: Vec<(String, Option<String>)> = matched
+        .into_iter()
+        .rev()
+        .map(|file| {
+            let heading = amended_heading(&events, dir, &file);
+            (file, heading)
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+/// Unconsumed handoffs in the project journal resolved from `cwd` that match
+/// `current_link`, sorted newest first.
+pub(crate) fn unconsumed_thread_handoffs(
+    cwd: &Path,
+    current_link: &str,
+) -> Vec<(String, Option<String>)> {
+    let Ok(dir) = resolve_dir(cwd) else {
+        return Vec::new();
+    };
+    unconsumed_thread_handoffs_in(&dir, current_link)
 }
 
 /// How far a change has got, named the way every other view names it: the
@@ -12835,8 +13131,20 @@ fn suggestion_identity(event: &JournalEvent) -> String {
     )
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize)]
-struct OpenQuestions {
+struct QuestionViewJson<'a> {
+    #[serde(flatten)]
+    view: &'a QuestionView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disposition: Option<QuestionDisposition>,
+}
+
+#[derive(Serialize)]
+struct OpenQuestions<'a> {
     schema: &'static str,
     dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12848,7 +13156,9 @@ struct OpenQuestions {
     /// predates it.
     #[serde(skip_serializing_if = "Option::is_none")]
     question_delivery: Option<Capability>,
-    questions: Vec<QuestionView>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    omitted_closed: usize,
+    questions: Vec<QuestionViewJson<'a>>,
 }
 
 /// Settled answer carried on an answered slot in a handle-grouped ballot.
@@ -13413,6 +13723,7 @@ fn format_milestone_wave_post_wait_readiness(
 fn questions(
     ctx: &Ctx,
     handle: Option<&str>,
+    include_closed: bool,
     json: bool,
     html_output: Option<page::QuestionsHtmlOutput<'_>>,
 ) -> Result<i32> {
@@ -13428,9 +13739,13 @@ fn questions(
     };
     let dir = resolve_dir(&ctx.cwd)?;
     let events = read_events(&dir)?;
+    let consumed = consumed_files(&events);
+    let (archived, relocated) = archived_and_relocated_files(&events);
+    let disposition_of =
+        |file: &str| question_artifact_disposition(&dir, &consumed, &archived, &relocated, file);
     let mut waited_by_map = waited_by_index(ctx, &dir, &events);
 
-    let views: Vec<QuestionView> = if let Some(handle) = handle {
+    let (views, omitted_closed): (Vec<QuestionView>, usize) = if let Some(handle) = handle {
         let slots = ballot_slots(&events, handle);
         let mut by_key: HashMap<(String, String), OpenQuestion> =
             questions_from(&dir, &events, true)?
@@ -13439,7 +13754,7 @@ fn questions(
                 .collect();
         let amendments_by_file = Amendments::collect_by_file(&events);
         let unamended = Amendments::default();
-        slots
+        let rows = slots
             .into_iter()
             .filter_map(|slot_info| {
                 let question = by_key.remove(&(slot_info.file, slot_info.question))?;
@@ -13471,9 +13786,12 @@ fn questions(
                     waited_by,
                 })
             })
-            .collect()
+            .collect();
+        (rows, 0)
     } else {
-        questions_from(&dir, &events, false)?
+        let (list, omitted_closed) =
+            questions_from_with_closed_count(&dir, &events, false, include_closed)?;
+        let rows = list
             .into_iter()
             .map(|question| {
                 let suggestions = suggestions_from(&events, &question.file, &question.question);
@@ -13491,10 +13809,21 @@ fn questions(
                     waited_by,
                 }
             })
-            .collect()
+            .collect();
+        (rows, omitted_closed)
     };
 
     if json {
+        let json_views: Vec<QuestionViewJson<'_>> = views
+            .iter()
+            .map(|view| {
+                let disp = disposition_of(&view.question.file);
+                QuestionViewJson {
+                    view,
+                    disposition: (disp != QuestionDisposition::Open).then_some(disp),
+                }
+            })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&OpenQuestions {
@@ -13502,7 +13831,8 @@ fn questions(
                 dir: dir.display().to_string(),
                 handle: handle.map(str::to_string),
                 question_delivery: capability(&events, QUESTION_DELIVERY_CAPABILITY),
-                questions: views,
+                omitted_closed,
+                questions: json_views,
             })?
         );
         return Ok(0);
@@ -13511,6 +13841,15 @@ fn questions(
     if let Some(html_output) = html_output {
         return page::render_questions(ctx, &dir, handle, &views, html_output);
     }
+
+    let disposition_tag = |file: &str| -> &'static str {
+        match disposition_of(file) {
+            QuestionDisposition::Open => "",
+            QuestionDisposition::Consumed => " [consumed]",
+            QuestionDisposition::Archived => " [archived]",
+            QuestionDisposition::Missing => " [missing]",
+        }
+    };
 
     if let Some(handle) = handle {
         if views.is_empty() {
@@ -13530,9 +13869,10 @@ fn questions(
             let slot = view.slot.unwrap_or(0);
             let question = &view.question;
             let status = view.status.unwrap_or("open");
+            let disp_tag = disposition_tag(&question.file);
             if status == "answered" {
                 println!(
-                    "  {slot}. [answered]  {}  {}  {}",
+                    "  {slot}. [answered]{disp_tag}  {}  {}  {}",
                     question.topic,
                     question.placement,
                     question.heading.as_deref().unwrap_or("")
@@ -13543,7 +13883,7 @@ fn questions(
                     Some(value) => value.clone(),
                 };
                 println!(
-                    "  {slot}. [open]  {}  {}  {}  settle by: {}",
+                    "  {slot}. [open]{disp_tag}  {}  {}  {}  settle by: {}",
                     question.topic,
                     question.placement,
                     question.heading.as_deref().unwrap_or(""),
@@ -13607,6 +13947,16 @@ fn questions(
 
     if views.is_empty() {
         println!("no question is awaiting settlement");
+        if omitted_closed > 0 {
+            let word = if omitted_closed == 1 {
+                "question"
+            } else {
+                "questions"
+            };
+            println!(
+                "({omitted_closed} unanswered {word} on closed, archived, or relocated artifacts omitted; pass --include-closed to inspect)"
+            );
+        }
         return Ok(0);
     }
     println!("questions awaiting settlement ({}):", views.len());
@@ -13616,8 +13966,13 @@ fn questions(
             None => "person".to_string(),
             Some(value) => value.clone(),
         };
+        let disp_tag = if include_closed {
+            disposition_tag(&question.file)
+        } else {
+            ""
+        };
         println!(
-            "  [{}]  {}  {}  {}  {}  settle by: {}",
+            "  [{}]{disp_tag}  {}  {}  {}  {}  settle by: {}",
             question.delivery.label(),
             question.asked_at,
             question.topic,
@@ -13638,6 +13993,16 @@ fn questions(
         println!(
             "    answer: arc journal answer {} --question {} --option <choice> --body-file -",
             question.file, question.question
+        );
+    }
+    if omitted_closed > 0 {
+        let word = if omitted_closed == 1 {
+            "question"
+        } else {
+            "questions"
+        };
+        println!(
+            "({omitted_closed} unanswered {word} on closed, archived, or relocated artifacts omitted; pass --include-closed to inspect)"
         );
     }
     Ok(0)
@@ -13984,15 +14349,85 @@ pub(crate) fn question_facts_in<'a>(
         .filter_map(move |e| question_facts(events, file, e.question_id.as_deref()?))
 }
 
+fn archived_and_relocated_files(events: &[JournalEvent]) -> (HashSet<&str>, HashSet<&str>) {
+    let mut archived = HashSet::new();
+    let mut relocated = HashSet::new();
+    for event in events {
+        if !event.known() {
+            continue;
+        }
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        match event.event.as_str() {
+            "archived" => {
+                archived.insert(file);
+            }
+            "unarchived" => {
+                archived.remove(file);
+            }
+            "storage-completed" => match event.storage_operation.as_deref() {
+                Some("archive") => {
+                    archived.insert(file);
+                }
+                Some("unarchive") => {
+                    archived.remove(file);
+                }
+                _ => {}
+            },
+            "relocated" => {
+                relocated.insert(file);
+            }
+            _ => {}
+        }
+    }
+    (archived, relocated)
+}
+
+fn question_artifact_disposition(
+    dir: &Path,
+    consumed: &HashSet<&str>,
+    archived: &HashSet<&str>,
+    relocated: &HashSet<&str>,
+    file: &str,
+) -> QuestionDisposition {
+    if consumed.contains(file) {
+        QuestionDisposition::Consumed
+    } else if relocated.contains(file) {
+        QuestionDisposition::Missing
+    } else if archived.contains(file)
+        || (!dir.join(file).is_file() && archive_dir(dir).join(file).is_file())
+    {
+        QuestionDisposition::Archived
+    } else if dir.join(file).is_file() {
+        QuestionDisposition::Open
+    } else {
+        QuestionDisposition::Missing
+    }
+}
+
 fn questions_from(
     dir: &Path,
     events: &[JournalEvent],
     include_answered: bool,
 ) -> Result<Vec<OpenQuestion>> {
+    questions_from_with_closed_count(dir, events, include_answered, include_answered)
+        .map(|(list, _)| list)
+}
+
+fn questions_from_with_closed_count(
+    dir: &Path,
+    events: &[JournalEvent],
+    include_answered: bool,
+    include_closed: bool,
+) -> Result<(Vec<OpenQuestion>, usize)> {
     let by_file = Amendments::collect_by_file(events);
     let unamended = Amendments::default();
     let amendments = |file: &str| by_file.get(file).unwrap_or(&unamended);
     let answered = answered_questions_in(events);
+    let consumed = consumed_files(events);
+    let (archived, relocated) = archived_and_relocated_files(events);
+    let cold = archive_dir(dir);
     let marker = capability(events, QUESTION_DELIVERY_CAPABILITY);
 
     let mut positions_by_question: HashMap<(&str, &str), Vec<&JournalEvent>> = HashMap::new();
@@ -14031,6 +14466,7 @@ fn questions_from(
     }
 
     let mut open = Vec::new();
+    let mut omitted_closed = 0usize;
     for (posed_at, event) in events
         .iter()
         .enumerate()
@@ -14042,6 +14478,16 @@ fn questions_from(
         };
         if !include_answered && answered.contains(&(file, question)) {
             continue;
+        }
+        if !include_closed {
+            let is_closed_artifact = consumed.contains(file)
+                || archived.contains(file)
+                || relocated.contains(file)
+                || (!dir.join(file).is_file() && cold.join(file).is_file());
+            if is_closed_artifact {
+                omitted_closed += 1;
+                continue;
+            }
         }
         let file_amendments = amendments(file);
         let q_positions = positions_by_question
@@ -14059,9 +14505,6 @@ fn questions_from(
                 })
                 .count()
         };
-        // Every question here is unanswered by construction, so the answered
-        // state cannot arise: this queue reports what is still waiting, and
-        // delivery says whether it is waiting on a prompt or on a reply.
         let deliveries = deliveries_by_question
             .get(&(file, question))
             .cloned()
@@ -14097,7 +14540,7 @@ fn questions_from(
         });
     }
     open.sort_by(|left, right| right.asked_at.cmp(&left.asked_at));
-    Ok(open)
+    Ok((open, omitted_closed))
 }
 
 /// Where the artifact a question sits on stands in its lifecycle.
@@ -21008,22 +21451,27 @@ fn question_dispositions_from_all(
     all_questions: &[OpenQuestion],
 ) -> (Vec<OpenQuestion>, Vec<WorkspaceQuestion>) {
     let answered = answered_questions_in(events);
-    let open: Vec<OpenQuestion> = all_questions
+    let (archived, relocated) = archived_and_relocated_files(events);
+    let unanswered: Vec<OpenQuestion> = all_questions
         .iter()
         .filter(|q| !answered.contains(&(q.file.as_str(), q.question.as_str())))
         .cloned()
         .collect();
     let archive = archive_dir(dir);
-    let rows = open
+    let rows: Vec<WorkspaceQuestion> = unanswered
         .iter()
         .map(|question| {
-            let file = &question.file;
+            let file = question.file.as_str();
             let disposition = if is_consumed(index.of(file), file) {
                 QuestionDisposition::Consumed
+            } else if relocated.contains(file) {
+                QuestionDisposition::Missing
+            } else if archived.contains(file)
+                || (!dir.join(file).is_file() && archive.join(file).is_file())
+            {
+                QuestionDisposition::Archived
             } else if dir.join(file).is_file() {
                 QuestionDisposition::Open
-            } else if archive.join(file).is_file() {
-                QuestionDisposition::Archived
             } else {
                 QuestionDisposition::Missing
             };
@@ -21032,6 +21480,11 @@ fn question_dispositions_from_all(
                 disposition,
             }
         })
+        .collect();
+    let open = rows
+        .iter()
+        .filter(|row| row.disposition == QuestionDisposition::Open)
+        .map(|row| row.question.clone())
         .collect();
     (open, rows)
 }
@@ -29562,6 +30015,13 @@ mod tests {
     }
 }
 
+/// Default preview cap on live `questions awaiting settlement` in non-`--all` catchup.
+const CATCHUP_QUESTIONS_PREVIEW_LIMIT: usize = 5;
+
+/// Maximum bytes read from the newest conclusion or unconsumed handoff when
+/// detecting cited open journal filenames for queue preview ranking.
+const MAX_CITATION_SCAN_BYTES: u64 = 512 * 1024;
+
 /// The journal half of `arc catchup`: live lanes, shared memories, and the
 /// actionable queue (full in JSON and `--all`, compact preview in default text).
 /// Rendered beside ledger state so one command answers "what is waiting on this
@@ -29584,6 +30044,90 @@ pub(crate) struct Orientation {
     open_questions: Vec<OpenQuestion>,
     #[serde(flatten)]
     queue: OpenItems,
+    /// Open artifact filenames explicitly cited in the newest conclusion or
+    /// newest unconsumed handoff, used to boost them in default queue previews.
+    #[serde(skip)]
+    cited_by_latest: BTreeSet<String>,
+}
+
+fn read_text_bounded_nofollow(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    let file = open_read_nofollow(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn collect_cited_open_files(dir: &Path, open: &[ArtifactEntry]) -> BTreeSet<String> {
+    if open.is_empty() || !dir.is_dir() {
+        return BTreeSet::new();
+    }
+    let newest_handoff = open
+        .iter()
+        .find(|entry| entry.kind.as_deref() == Some(JournalKind::Handoff.as_str()))
+        .map(|entry| entry.file.as_str());
+    let newest_conclusion = sorted_artifact_names(dir).ok().and_then(|names| {
+        names.into_iter().find(|name| {
+            parse_artifact_name(name)
+                .is_some_and(|(_, _, kind)| kind == JournalKind::Conclusion.as_str())
+        })
+    });
+
+    let mut bodies: Vec<(&str, String)> = Vec::new();
+    if let Some(handoff) = newest_handoff {
+        if let Some(body) = read_text_bounded_nofollow(&dir.join(handoff), MAX_CITATION_SCAN_BYTES)
+        {
+            bodies.push((handoff, body));
+        }
+    }
+    if let Some(conclusion) = newest_conclusion.as_deref() {
+        if let Some(body) =
+            read_text_bounded_nofollow(&dir.join(conclusion), MAX_CITATION_SCAN_BYTES)
+        {
+            bodies.push((conclusion, body));
+        }
+    }
+    if bodies.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut cited = BTreeSet::new();
+    for entry in open {
+        let matched = bodies
+            .iter()
+            .any(|(source, body)| *source != entry.file.as_str() && body.contains(&entry.file));
+        if matched {
+            cited.insert(entry.file.clone());
+        }
+    }
+    cited
+}
+
+fn rank_queue_preview_entries<'a>(
+    open: &'a [ArtifactEntry],
+    current_thread_files: Option<&BTreeSet<String>>,
+    cited_by_latest: &BTreeSet<String>,
+) -> Vec<&'a ArtifactEntry> {
+    let mut ranked: Vec<(u8, usize, &'a ArtifactEntry)> = open
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let is_thread = current_thread_files.is_some_and(|set| set.contains(&entry.file));
+            let is_handoff = entry.kind.as_deref() == Some(JournalKind::Handoff.as_str());
+            let tier = if is_thread && is_handoff {
+                0
+            } else if is_thread {
+                1
+            } else if cited_by_latest.contains(&entry.file) {
+                2
+            } else {
+                3
+            };
+            (tier, idx, entry)
+        })
+        .collect();
+    ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+    ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 pub(crate) fn orientation_with_states(
@@ -29625,10 +30169,20 @@ pub(crate) fn orientation_with_states(
                             .cloned()
                             .map(projection_cache::CachedMemoryEntry::into_entry)
                             .collect();
-                        let questions = cached.open_questions.clone();
+                        let questions = if !cached.questions_with_disposition.is_empty() {
+                            cached
+                                .questions_with_disposition
+                                .iter()
+                                .filter(|row| row.disposition == QuestionDisposition::Open)
+                                .map(|row| row.question.clone())
+                                .collect()
+                        } else {
+                            cached.open_questions.clone()
+                        };
                         let queue =
                             open_items_from_cached(ctx, &dir, &project, None, true, now, &cached);
-                        return Ok((pins, lanes, memories, questions, queue));
+                        let cited = collect_cited_open_files(&dir, &queue.open);
+                        return Ok((pins, lanes, memories, questions, queue, cited));
                     }
                 }
             }
@@ -29636,45 +30190,65 @@ pub(crate) fn orientation_with_states(
         let queue =
             collect_open_in_with_states(ctx, &dir, &project, None, true, shared_states, false)?;
         let events = read_events(&dir)?;
+        let cited = collect_cited_open_files(&dir, &queue.open);
         Ok((
             pins::pin_rows_from(&dir, &events)?,
             lanes_from_journal(&events, now),
             live_memories_from(&dir, &events)?,
             questions_from(&dir, &events, false)?,
             queue,
+            cited,
         ))
     })();
-    let (pins, lanes, workbenches, memories, open_questions, queue, project_journal_error) =
-        match project {
-            Ok((pins, lanes, memories, questions, mut queue)) => {
-                let workbenches = std::mem::take(&mut queue.workbenches);
-                (pins, lanes, workbenches, memories, questions, queue, None)
-            }
-            Err(error) => {
-                let source = resolve_dir(&ctx.cwd)
-                    .map(|dir| dir.display().to_string())
-                    .unwrap_or_else(|_| "project journal".to_string());
-                let queue = OpenItems {
-                    dir: source.clone(),
-                    open: Vec::new(),
-                    later: Vec::new(),
-                    feature_requests: Vec::new(),
-                    feedback: Vec::new(),
-                    pending: Vec::new(),
-                    questions: Vec::new(),
-                    workbenches: Vec::new(),
-                };
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    queue,
-                    Some(format!("{source}: {error:#}")),
-                )
-            }
-        };
+    let (
+        pins,
+        lanes,
+        workbenches,
+        memories,
+        open_questions,
+        queue,
+        cited_by_latest,
+        project_journal_error,
+    ) = match project {
+        Ok((pins, lanes, memories, questions, mut queue, cited)) => {
+            let workbenches = std::mem::take(&mut queue.workbenches);
+            (
+                pins,
+                lanes,
+                workbenches,
+                memories,
+                questions,
+                queue,
+                cited,
+                None,
+            )
+        }
+        Err(error) => {
+            let source = resolve_dir(&ctx.cwd)
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|_| "project journal".to_string());
+            let queue = OpenItems {
+                dir: source.clone(),
+                open: Vec::new(),
+                later: Vec::new(),
+                feature_requests: Vec::new(),
+                feedback: Vec::new(),
+                pending: Vec::new(),
+                questions: Vec::new(),
+                workbenches: Vec::new(),
+            };
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                queue,
+                BTreeSet::new(),
+                Some(format!("{source}: {error:#}")),
+            )
+        }
+    };
     Ok(Orientation {
         pins,
         lanes,
@@ -29685,6 +30259,7 @@ pub(crate) fn orientation_with_states(
         project_journal_error,
         open_questions,
         queue,
+        cited_by_latest,
     })
 }
 
@@ -29696,7 +30271,7 @@ fn memory_preview(memories: &[ArtifactEntry], compact: bool, render: fn(&[Artifa
     };
     render(&memories[..shown]);
     if shown < memories.len() {
-        println!("  (+{} more — arc catchup --all)", memories.len() - shown);
+        println!("  (+{} more: arc catchup --all)", memories.len() - shown);
     }
 }
 
@@ -29705,14 +30280,18 @@ impl Orientation {
         &self.queue.open
     }
 
-    pub(crate) fn render(&self, queue_preview_limit: Option<usize>) {
+    pub(crate) fn render_with_thread(
+        &self,
+        queue_preview_limit: Option<usize>,
+        current_thread_files: Option<&BTreeSet<String>>,
+    ) {
         if let Some(error) = &self.project_journal_error {
             println!(
                 "journal: unavailable ({})",
                 error.replace(['\n', '\r'], " ")
             );
         } else {
-            self.render_project(queue_preview_limit);
+            self.render_project(queue_preview_limit, current_thread_files);
             return;
         }
         self.render_global(queue_preview_limit.is_some());
@@ -29729,18 +30308,30 @@ impl Orientation {
         }
     }
 
-    fn render_project(&self, queue_preview_limit: Option<usize>) {
+    fn render_project(
+        &self,
+        queue_preview_limit: Option<usize>,
+        current_thread_files: Option<&BTreeSet<String>>,
+    ) {
+        let compact = queue_preview_limit.is_some();
         if !self.pins.is_empty() {
             pins::render_pins(&self.pins, Utc::now());
         }
         render_lanes(&self.lanes, Utc::now());
-        workbench::render_catchup(&self.workbenches, queue_preview_limit.is_some());
+        workbench::render_catchup(&self.workbenches, compact);
         if !self.open_questions.is_empty() {
             println!(
                 "questions awaiting settlement ({}):",
                 self.open_questions.len()
             );
-            for question in &self.open_questions {
+            let shown_questions = if compact {
+                self.open_questions
+                    .len()
+                    .min(CATCHUP_QUESTIONS_PREVIEW_LIMIT)
+            } else {
+                self.open_questions.len()
+            };
+            for question in self.open_questions.iter().take(shown_questions) {
                 let settle_by = match &question.settle_by {
                     None => "person",
                     Some(value) => value.as_str(),
@@ -29761,21 +30352,21 @@ impl Orientation {
                     );
                 }
             }
+            let omitted_questions = self.open_questions.len().saturating_sub(shown_questions);
+            if omitted_questions > 0 {
+                println!("  (+{omitted_questions} more: arc journal questions)");
+            }
             println!("  `arc journal questions` for the options, `journal answer` to settle one");
         }
-        memory_preview(
-            &self.memories,
-            queue_preview_limit.is_some(),
-            render_memories,
-        );
-        self.render_global(queue_preview_limit.is_some());
+        memory_preview(&self.memories, compact, render_memories);
+        self.render_global(compact);
         match queue_preview_limit {
-            Some(cap) => self.render_queue_preview(cap),
+            Some(cap) => self.render_queue_preview(cap, current_thread_files),
             None => self.render_queue_full(),
         }
     }
 
-    fn render_queue_preview(&self, cap: usize) {
+    fn render_queue_preview(&self, cap: usize, current_thread_files: Option<&BTreeSet<String>>) {
         let (open, later, feature_requests) = self.queue.tier_counts();
         let feedback = self.queue.feedback.len();
         let pending = self.queue.pending.len();
@@ -29792,12 +30383,31 @@ impl Orientation {
             counts.push_str(&format!(", {pending} pending transition"));
         }
         println!("  {counts}");
-        let shown = self.queue.open.len().min(cap);
-        for entry in self.queue.open.iter().take(shown) {
+        let ordered = rank_queue_preview_entries(
+            &self.queue.open,
+            current_thread_files,
+            &self.cited_by_latest,
+        );
+        let shown = ordered.len().min(cap);
+        for entry in ordered.into_iter().take(shown) {
             let kind = entry.kind.as_deref().unwrap_or("");
             let heading = entry.heading.as_deref().unwrap_or(entry.topic.as_str());
             let hint = render_plan_closure_hint(entry);
-            println!("  {}  {kind}  {heading}{hint}", entry.file);
+            let is_thread = current_thread_files.is_some_and(|set| set.contains(&entry.file));
+            let thread_mark = if is_thread { " [this thread]" } else { "" };
+            let cited_mark = if !is_thread && self.cited_by_latest.contains(&entry.file) {
+                " [cited]"
+            } else {
+                ""
+            };
+            let age_mark = entry
+                .age_seconds
+                .map(|seconds| format!(" ({}d)", seconds / 86_400))
+                .unwrap_or_default();
+            println!(
+                "  {}  {kind}  {heading}{hint}{thread_mark}{cited_mark}{age_mark}",
+                entry.file
+            );
         }
         let omitted = open.saturating_sub(shown);
         if omitted > 0 {
@@ -30391,5 +31001,209 @@ mod ownership_regressions {
             err.contains("more than 26") && err.contains("2=<option>"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn questions_from_excludes_consumed_archived_and_relocated_by_default_and_counts_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let open_file = "20260101T000000Z-open-discussion.md";
+        let consumed_file = "20260102T000000Z-done-discussion.md";
+        let archived_file = "20260103T000000Z-cold-discussion.md";
+        let relocated_file = "20260104T000000Z-moved-discussion.md";
+        std::fs::write(dir.path().join(open_file), "# Open\n").unwrap();
+        std::fs::write(dir.path().join(consumed_file), "# Consumed\n").unwrap();
+
+        let mk =
+            |value: serde_json::Value| -> JournalEvent { serde_json::from_value(value).unwrap() };
+        let q = |file: &str, qid: &str, ts: &str| {
+            mk(serde_json::json!({
+                "schema": "journal-events/2",
+                "ts": ts,
+                "topic": "t",
+                "file": file,
+                "event": "question",
+                "question_id": qid,
+                "placement": "opening",
+                "options": ["a", "b"]
+            }))
+        };
+        let events = vec![
+            q(open_file, "q-open", "2026-01-01T00:00:00Z"),
+            q(consumed_file, "q-consumed", "2026-01-02T00:00:00Z"),
+            mk(serde_json::json!({
+                "schema": "journal-events/2",
+                "ts": "2026-01-02T01:00:00Z",
+                "topic": "t",
+                "file": consumed_file,
+                "event": "consumed",
+                "outcome": "done"
+            })),
+            q(archived_file, "q-archived", "2026-01-03T00:00:00Z"),
+            mk(serde_json::json!({
+                "schema": "journal-events/2",
+                "ts": "2026-01-03T01:00:00Z",
+                "topic": "t",
+                "file": archived_file,
+                "event": "archived"
+            })),
+            q(relocated_file, "q-relocated", "2026-01-04T00:00:00Z"),
+            mk(serde_json::json!({
+                "schema": "journal-events/2",
+                "ts": "2026-01-04T01:00:00Z",
+                "topic": "t",
+                "file": relocated_file,
+                "event": "relocated",
+                "storage_destination": "/tmp/elsewhere",
+                "storage_digest": format!("sha256:{}", "a".repeat(64)),
+                "note": "moved"
+            })),
+        ];
+
+        let (default_list, omitted) =
+            questions_from_with_closed_count(dir.path(), &events, false, false).unwrap();
+        assert_eq!(default_list.len(), 1);
+        assert_eq!(default_list[0].question, "q-open");
+        assert_eq!(omitted, 3);
+
+        let (with_closed, omitted_all) =
+            questions_from_with_closed_count(dir.path(), &events, false, true).unwrap();
+        assert_eq!(with_closed.len(), 4);
+        assert_eq!(omitted_all, 0);
+
+        let all_for_handle = questions_from(dir.path(), &events, true).unwrap();
+        assert_eq!(all_for_handle.len(), 4);
+    }
+
+    #[test]
+    fn queue_preview_ranking_floats_thread_handoff_then_thread_item_then_cited_then_newest() {
+        let entry = |file: &str, kind: &str, age_days: u64| ArtifactEntry {
+            file: file.to_string(),
+            timestamp: "20260101T000000Z".to_string(),
+            filed_at: None,
+            timestamp_status: "canonical",
+            topic: "t".to_string(),
+            kind: Some(kind.to_string()),
+            heading: Some(file.to_string()),
+            age_seconds: Some(age_days * 86_400),
+            lane: None,
+            change: None,
+            verification: None,
+            amendments: None,
+            sources: None,
+            claims: Vec::new(),
+            availability: None,
+            claim_history: None,
+            storage: "hot".to_string(),
+            resolution: None,
+            resolution_basis: None,
+            last_position_at: None,
+            has_archived_positions: None,
+            questions: Vec::new(),
+            promotions: None,
+            promotion_state: None,
+            concluded_by: None,
+            feedback_key: None,
+            route: None,
+            parked: None,
+            facts: InventoryFacts::default(),
+        };
+
+        let open = vec![
+            entry("20260105T000000Z-newest-todo.md", "todo", 1),
+            entry("20260104T000000Z-cited-plan.md", "plan", 2),
+            entry("20260103T000000Z-thread-plan.md", "plan", 3),
+            entry("20260102T000000Z-thread-handoff.md", "handoff", 4),
+        ];
+        let thread_files = BTreeSet::from([
+            "20260103T000000Z-thread-plan.md".to_string(),
+            "20260102T000000Z-thread-handoff.md".to_string(),
+        ]);
+        let cited = BTreeSet::from(["20260104T000000Z-cited-plan.md".to_string()]);
+        let ranked = rank_queue_preview_entries(&open, Some(&thread_files), &cited);
+        let files: Vec<&str> = ranked.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(
+            files,
+            vec![
+                "20260102T000000Z-thread-handoff.md",
+                "20260103T000000Z-thread-plan.md",
+                "20260104T000000Z-cited-plan.md",
+                "20260105T000000Z-newest-todo.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn derived_child_changes_markdown_emits_table_for_children_targeting_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        gitio::git(root, &["init", "-b", "arc/integration"]).unwrap();
+        gitio::git(root, &["config", "user.name", "Test"]).unwrap();
+        gitio::git(root, &["config", "user.email", "t@example.com"]).unwrap();
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        gitio::git(root, &["add", "a.txt"]).unwrap();
+        gitio::git(root, &["commit", "-m", "init"]).unwrap();
+        let base = gitio::rev_parse(root, "HEAD").unwrap();
+
+        let child_wt = tmp.path().join("child-wt");
+        gitio::git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "arc/child-1",
+                child_wt.to_str().unwrap(),
+                "arc/integration",
+            ],
+        )
+        .unwrap();
+        std::fs::write(child_wt.join("b.txt"), "child\n").unwrap();
+        gitio::git(&child_wt, &["add", "b.txt"]).unwrap();
+        gitio::git(&child_wt, &["commit", "-m", "child commit"]).unwrap();
+
+        let opened_payload: crate::model::Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "child-1",
+            "title": "Child 1",
+            "profile": "local",
+            "target_branch": "arc/integration",
+            "branch": "arc/child-1",
+            "base": base,
+            "worktree": child_wt.display().to_string(),
+        }))
+        .unwrap();
+        let open_ev = crate::model::Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id: "ev-child".into(),
+            repository_id: "repo".into(),
+            change_id: "chg-child-1".into(),
+            created_at: Utc::now(),
+            actor: "lead".into(),
+            actor_source: Some(crate::model::ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            harness: None,
+            session: None,
+            model: None,
+            model_provenance: Default::default(),
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            payload: opened_payload,
+        };
+        let state = crate::state::reduce(&[open_ev]).unwrap();
+        let mut states = BTreeMap::new();
+        states.insert(state.change_id.clone(), state);
+
+        let table = derived_child_changes_markdown(root, "arc/integration", &states, Utc::now())
+            .expect("child table emitted");
+        assert!(table.contains("### Child changes targeting arc/integration"));
+        assert!(table.contains("`chg-child-1`"));
+        assert!(table.contains("`arc/child-1`"));
+        assert!(table.contains("+1/-0"));
+        assert!(table.contains("| clean |"));
     }
 }

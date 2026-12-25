@@ -289,6 +289,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "journal stamp",
     "journal lane list",
     "journal workbench list",
+    "journal workbench show",
     "journal export",
     "replica",
     "receipt",

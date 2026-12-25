@@ -72,6 +72,9 @@ const ORIENTATION_WALK_LIMIT: u64 = 2_000;
 /// exact file and byte counts while large active workbenches stop promptly.
 const ORIENTATION_EXACT_LIMIT: u64 = 256;
 
+/// Maximum bytes read when printing a workbench file via `journal workbench show`.
+const MAX_SHOW_BYTES: u64 = 1024 * 1024;
+
 /// How thoroughly a listing walks an open workbench directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WalkMode {
@@ -115,7 +118,10 @@ pub struct WorkbenchArgs {
 
 impl WorkbenchArgs {
     pub(super) fn writes(&self) -> bool {
-        !matches!(self.command, Some(WorkbenchCmd::List { .. }))
+        !matches!(
+            self.command,
+            Some(WorkbenchCmd::List { .. } | WorkbenchCmd::Show { .. })
+        )
     }
 }
 
@@ -140,6 +146,22 @@ pub enum WorkbenchCmd {
         /// Include closed and archived workbenches
         #[arg(long)]
         all: bool,
+        /// Emit structured JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a workbench's index and top-level files, or print one file from it
+    ///
+    /// Without `file`, prints the workbench summary, top-level entries, and
+    /// `WORKBENCH.md` when present. With `file`, prints that regular file's
+    /// contents safely without following symbolic links or leaving the
+    /// workbench directory.
+    /// Records no events; ledger reads do not require a parseable append policy.
+    Show {
+        /// The workbench's name, or its slug while one workbench of that slug is open
+        workbench: String,
+        /// Relative path of a regular file inside the workbench to print
+        file: Option<String>,
         /// Emit structured JSON instead of text
         #[arg(long)]
         json: bool,
@@ -245,6 +267,11 @@ pub enum WorkbenchCmd {
 pub(super) fn run(ctx: &Ctx, args: WorkbenchArgs) -> Result<i32> {
     match args.command {
         Some(WorkbenchCmd::List { all, json }) => list(ctx, all, json),
+        Some(WorkbenchCmd::Show {
+            workbench,
+            file,
+            json,
+        }) => show(ctx, &workbench, file.as_deref(), json),
         Some(WorkbenchCmd::Link {
             workbench,
             change,
@@ -1012,6 +1039,222 @@ fn list(ctx: &Ctx, all: bool, json: bool) -> Result<i32> {
     }
     for row in &rows {
         render_row(row);
+    }
+    Ok(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct WorkbenchShowEntry {
+    name: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+}
+
+/// Open a regular file at `rel` inside `root` without following symbolic links
+/// or allowing path traversal outside `root`.
+fn open_workbench_relative_file(root: &Dir, rel: &str) -> Result<std::fs::File> {
+    if rel.is_empty() || rel.contains('\0') || rel.ends_with('/') {
+        bail!("workbench file path {rel:?} must name a relative file inside the workbench");
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        bail!("workbench file path {rel:?} must be relative to the workbench");
+    }
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(seg) => parts.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                bail!("workbench file path {rel:?} escapes the workbench directory");
+            }
+        }
+    }
+    let Some((last, parents)) = parts.split_last() else {
+        bail!("workbench file path {rel:?} must name a file");
+    };
+    if parents.is_empty() {
+        return root
+            .open_file(last)
+            .with_context(|| format!("cannot open regular file {rel:?} in workbench"));
+    }
+    let mut dir = root
+        .open_dir(parents[0])
+        .with_context(|| format!("cannot open directory component in {rel:?}"))?;
+    for seg in &parents[1..] {
+        dir = dir
+            .open_dir(seg)
+            .with_context(|| format!("cannot open directory component in {rel:?}"))?;
+    }
+    dir.open_file(last)
+        .with_context(|| format!("cannot open regular file {rel:?} in workbench"))
+}
+
+fn read_bounded_utf8(file: std::fs::File, label: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    file.take(MAX_SHOW_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("cannot read {label}"))?;
+    if buf.len() as u64 > MAX_SHOW_BYTES {
+        bail!("{label} exceeds the {MAX_SHOW_BYTES}-byte display limit");
+    }
+    String::from_utf8(buf).map_err(|_| anyhow!("{label} is not valid UTF-8 text"))
+}
+
+fn workbench_top_entries(opened: &Dir, root_path: &Path) -> Result<Vec<WorkbenchShowEntry>> {
+    let mut entries = Vec::new();
+    for name in opened
+        .names()
+        .with_context(|| format!("cannot read {}", root_path.display()))?
+    {
+        let name = name.with_context(|| format!("cannot read {}", root_path.display()))?;
+        if name.as_encoded_bytes().starts_with(DRAFT_PREFIX.as_bytes()) {
+            continue;
+        }
+        let Some(stat) = opened
+            .entry(&name)
+            .with_context(|| format!("cannot inspect {}", root_path.join(&name).display()))?
+        else {
+            continue;
+        };
+        let (kind, bytes) = if stat.is_dir() {
+            ("dir", None)
+        } else if stat.is_file() {
+            ("file", Some(stat.size))
+        } else if stat.is_link() {
+            ("symlink", None)
+        } else {
+            ("other", None)
+        };
+        entries.push(WorkbenchShowEntry {
+            name: name.to_string_lossy().into_owned(),
+            kind,
+            bytes,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+fn show(ctx: &Ctx, address: &str, file: Option<&str>, json: bool) -> Result<i32> {
+    let dir = resolve_dir(&ctx.cwd)?;
+    let events = read_events(&dir)?;
+    let all = recorded(&events);
+    let workbench = resolve_address(&all, address)?;
+    let (path, storage, opened) = locate(&dir, workbench);
+    let Some(opened) = opened else {
+        bail!(
+            "workbench {} directory is missing at {}",
+            workbench.name,
+            path.display()
+        );
+    };
+
+    if let Some(rel) = file {
+        let handle = open_workbench_relative_file(&opened, rel)?;
+        let content = read_bounded_utf8(handle, rel)?;
+        if json {
+            #[derive(Serialize)]
+            struct ShowFile<'a> {
+                schema: &'static str,
+                name: &'a str,
+                storage: &'static str,
+                path: String,
+                file: &'a str,
+                content: String,
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ShowFile {
+                    schema: "arc-journal-workbench-show/1",
+                    name: &workbench.name,
+                    storage,
+                    path: path.display().to_string(),
+                    file: rel,
+                    content,
+                })?
+            );
+        } else {
+            print!("{content}");
+            if !content.ends_with('\n') {
+                println!();
+            }
+        }
+        return Ok(0);
+    }
+
+    let entries = workbench_top_entries(&opened, &path)?;
+    let index = match opened.open_file(OsStr::new(INDEX)) {
+        Ok(file) => Some(read_bounded_utf8(file, INDEX)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot open {}", path.join(INDEX).display()))
+        }
+    };
+    let state = if workbench.is_open() {
+        "open"
+    } else {
+        "closed"
+    };
+
+    if json {
+        #[derive(Serialize)]
+        struct ShowWorkbench<'a> {
+            schema: &'static str,
+            name: &'a str,
+            slug: &'a str,
+            purpose: &'a str,
+            state: &'static str,
+            storage: &'static str,
+            path: String,
+            entries: Vec<WorkbenchShowEntry>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            index: Option<String>,
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ShowWorkbench {
+                schema: "arc-journal-workbench-show/1",
+                name: &workbench.name,
+                slug: &workbench.slug,
+                purpose: workbench.purpose(),
+                state,
+                storage,
+                path: path.display().to_string(),
+                entries,
+                index,
+            })?
+        );
+        return Ok(0);
+    }
+
+    println!("workbench: {} ({state}, {storage})", workbench.name);
+    println!("purpose: {}", workbench.purpose());
+    println!("path: {}", path.display());
+    println!("entries ({}):", entries.len());
+    if entries.is_empty() {
+        println!("  (none)");
+    } else {
+        for entry in &entries {
+            match (entry.kind, entry.bytes) {
+                ("dir", _) => println!("  {}/", entry.name),
+                ("file", Some(bytes)) => {
+                    println!("  {} ({})", entry.name, crate::worktree_usage::human(bytes));
+                }
+                (kind, _) => println!("  {} ({kind})", entry.name),
+            }
+        }
+    }
+    if let Some(index) = index {
+        println!();
+        print!("{index}");
+        if !index.ends_with('\n') {
+            println!();
+        }
     }
     Ok(0)
 }
@@ -2509,5 +2752,35 @@ mod tests {
         assert!(fresh_orient.partial);
         assert_eq!(fresh_orient.entries, ORIENTATION_EXACT_LIMIT);
         assert!(DateTime::<Utc>::from(fresh_orient.newest.unwrap()) >= fresh_cutoff);
+    }
+
+    #[test]
+    fn workbench_show_reads_nested_files_lists_entries_and_blocks_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(INDEX), "# Index\n\nBody.\n").unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/00-INDEX.md"), "# Notes\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+
+        let root = Dir::open(dir.path()).unwrap();
+        let entries = workbench_top_entries(&root, dir.path()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["WORKBENCH.md", "link.txt", "notes"]);
+
+        let idx = open_workbench_relative_file(&root, INDEX).unwrap();
+        assert_eq!(read_bounded_utf8(idx, INDEX).unwrap(), "# Index\n\nBody.\n");
+
+        let nested = open_workbench_relative_file(&root, "notes/00-INDEX.md").unwrap();
+        assert_eq!(
+            read_bounded_utf8(nested, "notes/00-INDEX.md").unwrap(),
+            "# Notes\n"
+        );
+
+        assert!(open_workbench_relative_file(&root, "../secret.txt").is_err());
+        assert!(open_workbench_relative_file(&root, "/etc/passwd").is_err());
+        assert!(open_workbench_relative_file(&root, "link.txt").is_err());
     }
 }

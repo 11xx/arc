@@ -2676,7 +2676,14 @@ pub(crate) fn wait(ctx: &Ctx, name: &str, id: &str, file: &str, question: &str) 
         .into_iter()
         .find(|open| open.file == file && open.question == question);
     match waiting {
-        None => bail!("question {question} of {file} is answered; nothing waits on it"),
+        None => {
+            if super::answered_questions_in(&open.events).contains(&(file, question)) {
+                bail!("question {question} of {file} is answered; nothing waits on it");
+            }
+            bail!(
+                "question {question} of {file} is on a closed, archived, or relocated artifact; nothing waits on it"
+            );
+        }
         Some(open) if !waits_on_person(&open) => bail!(
             "question {question} of {file} is settled by {}, not by a person",
             open.settle_by.as_deref().unwrap_or_default()
