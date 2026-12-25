@@ -1581,6 +1581,9 @@ enum Cmd {
     /// `review_context`; see `arc guide debt-clearance`.
     /// Gate rows carry recorded wait, preparation, command wall and CPU time and
     /// host observations; see `arc guide change-gates`.
+    /// `danger` resolves the effective protected-path range (`arc guide debt-policy`)
+    /// and carries `opening_range` and `effective_range` whenever the effective base
+    /// differs from the opening base.
     Status {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
@@ -1759,7 +1762,9 @@ enum Cmd {
     /// Integration preflight under the resolved target shape or --shape; exit code identifies the first blocker.
     ///
     /// arc-check/4 reports recorded origins, admission provenance, content
-    /// coverage, gating eligibility, and the selected authorizing verdict.
+    /// coverage, gating eligibility, the selected authorizing verdict, and `danger`
+    /// (with `opening_range` and `effective_range` when the effective danger base
+    /// differs from the opening base; see `arc guide debt-policy`).
     /// A `none = "<reason>"` declaration in the invoking checkout's
     /// .arc/changelog.toml silences no-changelog-entry and prints its reason;
     /// JSON includes the optional changelog_none reason. This declaration

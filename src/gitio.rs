@@ -833,6 +833,29 @@ pub fn current_branch(cwd: &Path) -> Result<Option<String>> {
     })
 }
 
+/// Repository-relative paths differing between two commits or trees via
+/// two-dot `git diff-tree --no-commit-id --no-renames --name-only -r -z`.
+pub fn changed_paths_between(cwd: &Path, left: &str, right: &str) -> Result<Vec<Vec<u8>>> {
+    let raw = git_bytes(
+        cwd,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--no-renames",
+            "--name-only",
+            "-r",
+            "-z",
+            left,
+            right,
+        ],
+    )?;
+    Ok(raw
+        .split(|&b| b == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| path.to_vec())
+        .collect())
+}
+
 /// Repository-relative paths a change touched between two revisions.
 pub fn changed_paths(cwd: &Path, base: &str, head: &str) -> Result<Vec<String>> {
     if let Some(paths) = listing::changed_paths(cwd, base, head) {
@@ -896,6 +919,40 @@ pub fn merge_base(cwd: &Path, a: &str, b: &str) -> Result<String> {
         Ok((Some(base), concrete))
     })?
     .context("git omitted merge base")
+}
+
+/// All merge bases of `a` and `b` via `git merge-base --all`.
+pub fn merge_bases(cwd: &Path, a: &str, b: &str) -> Result<Vec<String>> {
+    let direct = || -> Result<Vec<String>> {
+        let out = git(cwd, &["merge-base", "--all", a, b])?;
+        let mut bases = Vec::new();
+        for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if !is_full_object_id(line) {
+                bail!("invalid git merge-base --all response");
+            }
+            bases.push(line.to_string());
+        }
+        Ok(bases)
+    };
+    if !concrete_pair(a, b) {
+        return direct();
+    }
+    let joined = answers::maybe_cached_text(cwd, &["merge_bases", a, b], false, || {
+        let bases = if sole_parent_is(cwd, a, b) {
+            vec![a.to_owned()]
+        } else {
+            direct()?
+        };
+        let concrete = !bases.is_empty() && bases.iter().all(|id| id.len() == a.len());
+        Ok((Some(bases.join("\n")), concrete))
+    })?
+    .context("git omitted merge bases")?;
+    Ok(joined
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// What merging one revision into another would produce, computed without a

@@ -3739,6 +3739,16 @@ pub struct DangerScope {
     /// The touched paths that matched a declared pattern.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Opening revision range (`state.base..head`), recorded when the
+    /// effective range evaluated for danger paths starts at a different base
+    /// than `state.base`. Additive in `arc-status/27` and `arc-check/4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_range: Option<String>,
+    /// Effective revision range (`effective_base..head`) evaluated for
+    /// declared danger paths, recorded when `effective_base != state.base`.
+    /// Additive in `arc-status/27` and `arc-check/4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_range: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

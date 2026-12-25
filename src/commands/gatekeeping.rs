@@ -60,6 +60,7 @@ struct CheckOutput<'a> {
     ready: bool,
     exit_code: i32,
     blockers: Vec<CheckBlocker>,
+    danger: &'a crate::status::DangerScope,
     #[serde(skip_serializing_if = "Option::is_none")]
     siblings: Option<&'a crate::status::SiblingsStatus>,
     #[serde(skip_serializing_if = "<[crate::status::UnprovedItem]>::is_empty")]
@@ -12179,6 +12180,7 @@ fn check(
                     exit_code: blocker.exit_code(),
                 })
                 .collect(),
+            danger: &report.danger,
             siblings: report.siblings.as_ref(),
             unproved_items: &report.unproved_items,
             proof_check_error: report.proof_check_error.as_deref(),
@@ -12212,6 +12214,17 @@ fn check(
         print!("{}", render::blocker_explanation(&st, &report));
     }
     if !explain {
+        if report.danger.range_note().is_some() {
+            println!(
+                "danger: {} ({})",
+                if report.danger.dangerous {
+                    "dangerous"
+                } else {
+                    "not dangerous"
+                },
+                report.danger.explain()
+            );
+        }
         for gate in report
             .gates
             .iter()

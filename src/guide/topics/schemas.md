@@ -194,6 +194,9 @@ SCHEMAS
   `change-opened` carries opt. `branch_created` (`arc-state/3`);
   `change-opened`/`change-checkout-bound` carry opt. `checkout_host`
   (`arc-state/3`, `arc-status/27`; provenance only).
+  `danger` on `arc-status/27` and `arc-check/4` carries optional
+  `opening_range` and `effective_range` when `effective_base != state.base`
+  (`arc guide debt-policy`).
 
   For internal format versions and optional view/event field details,
   see `arc guide schemas-internal`.

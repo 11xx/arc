@@ -1440,15 +1440,17 @@ fn plan(
     let mut budget_rules = None;
     let top_index = members.len() - 1;
     let mut top_gates: BTreeMap<String, String> = BTreeMap::new();
+    let mut earlier_heads: Vec<String> = Vec::new();
     for (index, member) in members.iter().enumerate() {
         let mut selected = member.clone();
         selected.target_branch = target.clone();
         ctx.ensure_target_declares_actor(&selected)?;
-        let mut report = ctx.report_for_integration(
+        let mut report = ctx.report_for_landing_member(
             store,
             &selected,
             &target,
             crate::integration::Shape::FfOnly,
+            &earlier_heads,
         )?;
         let mut planned_debt = None;
         if report.blockers().contains(&Blocker::NoValidApproval) {
@@ -1469,11 +1471,12 @@ fn plan(
                 }
                 selected = debt_plan.projected(store, &selected)?;
                 selected.target_branch = target.clone();
-                report = ctx.report_for_integration(
+                report = ctx.report_for_landing_member(
                     store,
                     &selected,
                     &target,
                     crate::integration::Shape::FfOnly,
+                    &earlier_heads,
                 )?;
             }
         }
@@ -1794,6 +1797,7 @@ fn plan(
             iterating: member.iterating,
             auto_trailers: member_auto_trailers,
         });
+        earlier_heads.push(patchset.head.clone());
         reports.push(report);
         projected_states.push(selected);
         declarations_used.push(normalized);

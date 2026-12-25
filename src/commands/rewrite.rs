@@ -815,8 +815,29 @@ pub(crate) fn sync_change_trailers(
     let declarations = crate::declarations::for_change(&cwd, state)?;
     let mut state = state.clone();
     state.set_review_context(declarations.review_context.clone());
-    let danger =
-        crate::status::DangerScope::resolve(&state, &declarations.policy, &cwd, Some(&head));
+    let merged_tree = gitio::merge_outcome(&cwd, &target_head, &head)
+        .ok()
+        .and_then(|merge| merge.tree);
+    let open_prereq_heads = if state.blocked_by.is_empty() {
+        Vec::new()
+    } else {
+        let states = store.readable_states_shared()?;
+        crate::status::open_prerequisite_heads(&cwd, &state, &states)
+    };
+    let danger = crate::status::DangerScope::resolve(
+        &state,
+        &declarations.policy,
+        &cwd,
+        Some(&head),
+        crate::status::DangerResolveContext {
+            target_head: Some(&target_head),
+            merged_tree: merged_tree.as_deref(),
+            floor: crate::status::DangerFloor {
+                open_prerequisite_heads: &open_prereq_heads,
+                landing_earlier_heads: &[],
+            },
+        },
+    );
     let projected = crate::trailers::for_change(
         &state,
         &crate::trailers::ReviewProjection {

@@ -873,11 +873,36 @@ pub(crate) fn print(ctx: &Ctx, reference: &str, commit: Option<&str>, json: bool
     } else {
         gitio::branch_head(&ctx.cwd, &state.branch).ok()
     };
+    let target_head = if state.closure.is_some() {
+        None
+    } else {
+        gitio::branch_head(&ctx.cwd, &state.target_branch).ok()
+    };
+    let merged_tree = match (&current_head, &target_head) {
+        (Some(head), Some(target)) => gitio::merge_outcome(&ctx.cwd, target, head)
+            .ok()
+            .and_then(|merge| merge.tree),
+        _ => None,
+    };
+    let open_prereq_heads = if state.closure.is_some() || state.blocked_by.is_empty() {
+        Vec::new()
+    } else {
+        let states = store.readable_states_shared()?;
+        crate::status::open_prerequisite_heads(&ctx.cwd, &state, &states)
+    };
     let danger = crate::status::DangerScope::resolve(
         &state,
         &declarations.policy,
         &ctx.cwd,
         current_head.as_deref(),
+        crate::status::DangerResolveContext {
+            target_head: target_head.as_deref(),
+            merged_tree: merged_tree.as_deref(),
+            floor: crate::status::DangerFloor {
+                open_prerequisite_heads: &open_prereq_heads,
+                landing_earlier_heads: &[],
+            },
+        },
     );
     let review = crate::trailers::ReviewProjection {
         current_head: current_head.as_deref(),

@@ -265,7 +265,8 @@ fn report(
         .blockers_ready
         .iter()
         .any(|dep| !dep.integrated);
-    let mut report = status::build_at_with_shape(
+    let open_prereq_heads = status::open_prerequisite_heads(&ctx.cwd, &selected, &states);
+    let mut report = status::build_at_with_shape_and_floor(
         &selected,
         &ctx.cwd,
         &declarations.gates,
@@ -277,6 +278,10 @@ fn report(
         fork::fork_slug_for_branch(&ctx.cwd, &state.branch)?,
         Shape::NoFf,
         None,
+        status::DangerFloor {
+            open_prerequisite_heads: &open_prereq_heads,
+            landing_earlier_heads: &[],
+        },
     )?;
     report.blocker_status = canonical_dependencies;
     report.require_lands_with(super::land::lands_with_report_ignoring(
@@ -1279,7 +1284,7 @@ pub fn check_provisional(
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({ "schema":"arc-check/4", "change_id": state.change_id, "mode":"provisional", "ready":code==0, "exit_code":code, "refusal":refusal, "blockers":report.as_ref().map(|r| r.blockers()), "gates":report.as_ref().map(|r| &r.gates), "budget_raises":report.as_ref().map(|r| &r.budget_raises), "budget_errors":report.as_ref().map(|r| &r.budget_errors), "budget_rules":report.as_ref().map(|r| &r.budget_rules), "provisional_prerequisites":report.as_ref().map(|r| &r.provisional_prerequisites) })
+                &serde_json::json!({ "schema":"arc-check/4", "change_id": state.change_id, "mode":"provisional", "ready":code==0, "exit_code":code, "refusal":refusal, "blockers":report.as_ref().map(|r| r.blockers()), "danger":report.as_ref().map(|r| &r.danger), "gates":report.as_ref().map(|r| &r.gates), "budget_raises":report.as_ref().map(|r| &r.budget_raises), "budget_errors":report.as_ref().map(|r| &r.budget_errors), "budget_rules":report.as_ref().map(|r| &r.budget_rules), "provisional_prerequisites":report.as_ref().map(|r| &r.provisional_prerequisites) })
             )?
         );
     } else if let Some(refusal) = refusal {

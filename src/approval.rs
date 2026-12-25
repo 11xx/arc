@@ -693,6 +693,8 @@ mod tests {
             dangerous: true,
             rule: DangerRule::DeclaredPath,
             paths: vec!["src/approval.rs".into()],
+            opening_range: None,
+            effective_range: None,
         }
     }
 
@@ -701,6 +703,8 @@ mod tests {
             dangerous: false,
             rule: DangerRule::Untouched,
             paths: Vec::new(),
+            opening_range: None,
+            effective_range: None,
         }
     }
 
@@ -1032,6 +1036,8 @@ mod tests {
             dangerous: true,
             rule: DangerRule::NotDeclared,
             paths: Vec::new(),
+            opening_range: None,
+            effective_range: None,
         };
         let outcome = decide(&ApprovalFacts {
             danger: &undeclared,

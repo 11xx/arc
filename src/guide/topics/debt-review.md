@@ -179,5 +179,6 @@ REVIEW COVERAGE AND DEBT
   independent or as self-review, whether it cast a verdict or only filed
   findings.
 
-  For `[danger] paths`, policy layering, and receiver authority, see
-  `arc guide debt-policy`. Clearance requirements: `arc guide debt-clearance`.
+  For `[danger] paths`, effective protected-path range rules, policy layering,
+  and receiver authority, see `arc guide debt-policy`. Clearance requirements:
+  `arc guide debt-clearance`.

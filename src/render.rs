@@ -603,6 +603,18 @@ pub fn markdown(
     if let Some(line) = merged_tree_line(report) {
         let _ = writeln!(w, "- {line}");
     }
+    if report.danger.range_note().is_some() {
+        let _ = writeln!(
+            w,
+            "- Danger scope: {} ({})",
+            if report.danger.dangerous {
+                "dangerous"
+            } else {
+                "not dangerous"
+            },
+            report.danger.explain()
+        );
+    }
     let _ = writeln!(w, "- Next step: {}", next_step(report));
     if let Some(t3) = &report.t3_delegates {
         let _ = writeln!(
@@ -4224,6 +4236,18 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
     let _ = writeln!(out, "Integration readiness for {}", state.change_id);
     if let Some(line) = merged_tree_line(report) {
         let _ = writeln!(out, "{line}");
+    }
+    if report.danger.range_note().is_some() {
+        let _ = writeln!(
+            out,
+            "danger scope: {} ({})",
+            if report.danger.dangerous {
+                "dangerous"
+            } else {
+                "not dangerous"
+            },
+            report.danger.explain()
+        );
     }
     let _ = writeln!(out);
 

@@ -2811,6 +2811,78 @@ pub struct ExternalVerdictStatus {
 /// facts, dependency state, and the declared gate policy.
 pub use crate::model::{DangerRule, DangerScope};
 
+/// Explicit stacked-floor authorization inputs for [`DangerScope::resolve`].
+///
+/// Raising `effective_base` from `merge_base(target, head)` to `state.base` is
+/// permitted only when `state.base` is covered by an active open prerequisite
+/// in `state.blocked_by` or equals the head of an earlier member in an atomic
+/// `arc land --together` plan.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DangerFloor<'a> {
+    /// Heads of active open prerequisites in `state.blocked_by`.
+    /// Authorizes `state.base` when `state.base` is an ancestor of any entry.
+    pub open_prerequisite_heads: &'a [String],
+    /// Heads of earlier members in an atomic `arc land --together` plan.
+    /// Authorizes `state.base` when `state.base` equals any entry.
+    pub landing_earlier_heads: &'a [String],
+}
+
+/// Resolution inputs for [`DangerScope::resolve`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DangerResolveContext<'a> {
+    /// Observed target branch head for an open change. Must be `None` for
+    /// closed changes and `--at` historical replay.
+    pub target_head: Option<&'a str>,
+    /// Clean prospective merged tree (`target_head` merged with `head`), when
+    /// available.
+    pub merged_tree: Option<&'a str>,
+    /// Explicit stacked-floor authorization inputs.
+    pub floor: DangerFloor<'a>,
+}
+
+/// Resolve active open prerequisite heads for `state.blocked_by`.
+///
+/// Only open prerequisites can authorize `state.base` as a stacked floor for
+/// danger-scope resolution: closed prerequisites either already moved the
+/// target past their commits or closed without integrating and must never
+/// hide unintegrated danger commits.
+pub(crate) fn open_prerequisite_heads(
+    cwd: &Path,
+    state: &ChangeState,
+    states: &BTreeMap<String, ChangeState>,
+) -> Vec<String> {
+    if state.is_closed() || state.blocked_by.is_empty() {
+        return Vec::new();
+    }
+    let mut heads = Vec::new();
+    for prereq_id in &state.blocked_by {
+        let Some(prereq) = states.get(prereq_id) else {
+            continue;
+        };
+        if prereq.is_closed() {
+            continue;
+        }
+        let head = gitio::branch_head(cwd, &prereq.branch)
+            .ok()
+            .or_else(|| prereq.latest_patchset().map(|ps| ps.head.clone()));
+        if let Some(head) = head {
+            heads.push(head);
+        }
+    }
+    heads
+}
+
+fn stacked_floor_authorized(cwd: &Path, state_base: &str, floor: DangerFloor<'_>) -> bool {
+    floor
+        .open_prerequisite_heads
+        .iter()
+        .any(|prereq_head| gitio::is_ancestor(cwd, state_base, prereq_head).unwrap_or(false))
+        || floor
+            .landing_earlier_heads
+            .iter()
+            .any(|earlier_head| earlier_head == state_base)
+}
+
 impl DangerScope {
     /// Independent review is owed when the repository forbids self-approval
     /// *and* this change is in scope for that rule.
@@ -2818,9 +2890,23 @@ impl DangerScope {
         policy.policy.forbid_self_approval && self.dangerous
     }
 
+    /// Dual-range diagnostic clause when the effective danger range differs
+    /// from the change's opening range.
+    pub fn range_note(&self) -> Option<String> {
+        match (
+            self.opening_range.as_deref(),
+            self.effective_range.as_deref(),
+        ) {
+            (Some(opening), Some(effective)) => Some(format!(
+                "opening range {opening}, effective range {effective}"
+            )),
+            _ => None,
+        }
+    }
+
     /// One line naming why the gate landed where it did.
     pub fn explain(&self) -> String {
-        match self.rule {
+        let base = match self.rule {
             DangerRule::NotDeclared => {
                 "the project declares no dangerous surfaces, so every change needs one".into()
             }
@@ -2832,11 +2918,16 @@ impl DangerScope {
             DangerRule::Undetermined => {
                 "the touched paths could not be established, so it is assumed dangerous".into()
             }
+        };
+        match self.range_note() {
+            Some(note) => format!("{base} ({note})"),
+            None => base,
         }
     }
 
-    /// No working tree to diff. An unknown surface is the one case where
-    /// guessing wrong must not lower the bar.
+    /// No working tree to diff, or the effective range could not be
+    /// established. An unknown surface is the one case where guessing wrong
+    /// must not lower the bar.
     pub fn undetermined(state: &ChangeState) -> Self {
         DangerScope {
             dangerous: true,
@@ -2846,6 +2937,8 @@ impl DangerScope {
                 DangerRule::Undetermined
             },
             paths: Vec::new(),
+            opening_range: None,
+            effective_range: None,
         }
     }
 
@@ -2854,12 +2947,61 @@ impl DangerScope {
         policy: &PolicyFile,
         cwd: &Path,
         head: Option<&str>,
+        ctx: DangerResolveContext<'_>,
     ) -> Self {
+        // Closed changes never consult live target_branch. Return the recorded
+        // authorization danger scope when present; otherwise evaluate the
+        // closure's own landed range base (when non-degenerate) or
+        // state.base..head.
+        if state.is_closed() {
+            if let Some(recorded) = state
+                .closure
+                .as_ref()
+                .and_then(|closure| closure.authorization.as_ref())
+                .and_then(|auth| auth.danger.as_ref())
+            {
+                return recorded.clone();
+            }
+            if state.dangerous {
+                return DangerScope {
+                    dangerous: true,
+                    rule: DangerRule::Escalated,
+                    paths: Vec::new(),
+                    opening_range: None,
+                    effective_range: None,
+                };
+            }
+            if !policy.danger.is_declared() {
+                return DangerScope {
+                    dangerous: true,
+                    rule: DangerRule::NotDeclared,
+                    paths: Vec::new(),
+                    opening_range: None,
+                    effective_range: None,
+                };
+            }
+            let Some(head) = head else {
+                return DangerScope::undetermined(state);
+            };
+            let effective_base = state
+                .closure
+                .as_ref()
+                .and_then(|closure| closure.range_base.as_deref())
+                .filter(|&rb| rb != head || head == state.base)
+                .unwrap_or(state.base.as_str());
+            let Ok(changed) = gitio::changed_paths_between(cwd, effective_base, head) else {
+                return DangerScope::undetermined(state);
+            };
+            return Self::from_changed_paths(state, policy, effective_base, head, &changed);
+        }
+
         if state.dangerous {
             return DangerScope {
                 dangerous: true,
                 rule: DangerRule::Escalated,
                 paths: Vec::new(),
+                opening_range: None,
+                effective_range: None,
             };
         }
         // An undeclared list keeps the previous uniform behaviour, so
@@ -2869,15 +3011,89 @@ impl DangerScope {
                 dangerous: true,
                 rule: DangerRule::NotDeclared,
                 paths: Vec::new(),
+                opening_range: None,
+                effective_range: None,
             };
         }
         let Some(head) = head else {
             return DangerScope::undetermined(state);
         };
-        let Ok(changed) = gitio::changed_paths(cwd, &state.base, head) else {
+
+        // Historical replay (`--at`) or unreadable target: evaluate
+        // `state.base..head` without consulting live `target_branch`.
+        let Some(target_head) = ctx.target_head else {
+            let Ok(changed) = gitio::changed_paths_between(cwd, &state.base, head) else {
+                return DangerScope::undetermined(state);
+            };
+            return Self::from_changed_paths(state, policy, &state.base, head, &changed);
+        };
+
+        let Ok(bases) = gitio::merge_bases(cwd, target_head, head) else {
             return DangerScope::undetermined(state);
         };
-        let paths = policy.danger.matching(changed.iter().map(String::as_str));
+        if bases.len() != 1 {
+            return DangerScope::undetermined(state);
+        }
+        let mb = bases[0].as_str();
+
+        // Open `already-contained` change (`mb == head` while
+        // `head != state.base`): never collapse to an empty `head..head` diff.
+        let (effective_base, used_stacked_floor) = if mb == head && head != state.base {
+            (state.base.as_str(), false)
+        } else if mb != state.base
+            && gitio::is_ancestor(cwd, mb, &state.base).unwrap_or(false)
+            && gitio::is_ancestor(cwd, &state.base, head).unwrap_or(false)
+            && stacked_floor_authorized(cwd, &state.base, ctx.floor)
+        {
+            (state.base.as_str(), true)
+        } else {
+            (mb, false)
+        };
+
+        let Ok(mut changed) = gitio::changed_paths_between(cwd, effective_base, head) else {
+            return DangerScope::undetermined(state);
+        };
+        if let Some(merged_tree) = ctx.merged_tree {
+            let Ok(merged_paths) = gitio::changed_paths_between(cwd, target_head, merged_tree)
+            else {
+                return DangerScope::undetermined(state);
+            };
+            if used_stacked_floor {
+                let Ok(floor_paths) = gitio::changed_paths_between(cwd, mb, &state.base) else {
+                    return DangerScope::undetermined(state);
+                };
+                let floor_set: std::collections::BTreeSet<Vec<u8>> =
+                    floor_paths.into_iter().collect();
+                for path in merged_paths {
+                    if !floor_set.contains(&path) {
+                        changed.push(path);
+                    }
+                }
+            } else {
+                changed.extend(merged_paths);
+            }
+        }
+        Self::from_changed_paths(state, policy, effective_base, head, &changed)
+    }
+
+    fn from_changed_paths(
+        state: &ChangeState,
+        policy: &PolicyFile,
+        effective_base: &str,
+        head: &str,
+        changed: &[Vec<u8>],
+    ) -> Self {
+        let paths = policy
+            .danger
+            .matching_bytes(changed.iter().map(Vec::as_slice));
+        let (opening_range, effective_range) = if effective_base != state.base {
+            (
+                Some(format!("{}..{}", state.base, head)),
+                Some(format!("{effective_base}..{head}")),
+            )
+        } else {
+            (None, None)
+        };
         DangerScope {
             dangerous: !paths.is_empty(),
             rule: if paths.is_empty() {
@@ -2886,6 +3102,8 @@ impl DangerScope {
                 DangerRule::DeclaredPath
             },
             paths,
+            opening_range,
+            effective_range,
         }
     }
 }
@@ -2921,6 +3139,26 @@ pub fn build(
     blocks: Vec<String>,
     fork: Option<String>,
 ) -> Result<StatusReport> {
+    build_with_floor(
+        state,
+        cwd,
+        declarations,
+        dependency_status,
+        blocks,
+        fork,
+        DangerFloor::default(),
+    )
+}
+
+pub fn build_with_floor(
+    state: &ChangeState,
+    cwd: &Path,
+    declarations: &Declarations,
+    dependency_status: BlockerStatus,
+    blocks: Vec<String>,
+    fork: Option<String>,
+    danger_floor: DangerFloor<'_>,
+) -> Result<StatusReport> {
     build_with_footprint_fallback(
         state,
         cwd,
@@ -2929,19 +3167,21 @@ pub fn build(
         blocks,
         fork,
         true,
+        danger_floor,
     )
 }
 
 /// Build a status report for a multi-change listing (`catchup`, `inbox`,
 /// `workspace`): derives `scope_drift` strictly from recorded patchset
 /// footprints without spawning per-change `git diff` fallbacks.
-pub fn build_for_listing(
+pub fn build_for_listing_with_floor(
     state: &ChangeState,
     cwd: &Path,
     declarations: &Declarations,
     dependency_status: BlockerStatus,
     blocks: Vec<String>,
     fork: Option<String>,
+    danger_floor: DangerFloor<'_>,
 ) -> Result<StatusReport> {
     build_with_footprint_fallback(
         state,
@@ -2951,9 +3191,11 @@ pub fn build_for_listing(
         blocks,
         fork,
         false,
+        danger_floor,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_footprint_fallback(
     state: &ChangeState,
     cwd: &Path,
@@ -2962,6 +3204,7 @@ fn build_with_footprint_fallback(
     blocks: Vec<String>,
     fork: Option<String>,
     allow_git_footprint_fallback: bool,
+    danger_floor: DangerFloor<'_>,
 ) -> Result<StatusReport> {
     let mut selected = state.clone();
     selected.set_review_context(declarations.review_context.clone());
@@ -2977,6 +3220,7 @@ fn build_with_footprint_fallback(
         Utc::now(),
         fork,
         allow_git_footprint_fallback,
+        danger_floor,
     )?;
     report.declaration_notes = declarations.notes.clone();
     Ok(report)
@@ -2994,6 +3238,7 @@ fn build_at_with_footprint_fallback(
     now: DateTime<Utc>,
     fork: Option<String>,
     allow_git_footprint_fallback: bool,
+    danger_floor: DangerFloor<'_>,
 ) -> Result<StatusReport> {
     let shape = if target_unreadable || state.is_closed() {
         crate::integration::Shape::FfOnly
@@ -3018,6 +3263,7 @@ fn build_at_with_footprint_fallback(
         shape,
         None,
         allow_git_footprint_fallback,
+        danger_floor,
     )
 }
 
@@ -3055,7 +3301,7 @@ pub fn prefetch_listing<'a>(cwd: &Path, states: impl Iterator<Item = &'a ChangeS
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_at_with_shape(
+pub fn build_at_with_shape_and_floor(
     state: &ChangeState,
     cwd: &Path,
     gates: &GatesFile,
@@ -3067,6 +3313,7 @@ pub fn build_at_with_shape(
     fork: Option<String>,
     shape: crate::integration::Shape,
     evaluate: Option<CreateEvaluationCheckout<'_>>,
+    danger_floor: DangerFloor<'_>,
 ) -> Result<StatusReport> {
     build_at_with_shape_and_footprint(
         state,
@@ -3081,6 +3328,7 @@ pub fn build_at_with_shape(
         shape,
         evaluate,
         true,
+        danger_floor,
     )
 }
 
@@ -3098,6 +3346,7 @@ fn build_at_with_shape_and_footprint(
     shape: crate::integration::Shape,
     evaluate: Option<CreateEvaluationCheckout<'_>>,
     allow_git_footprint_fallback: bool,
+    danger_floor: DangerFloor<'_>,
 ) -> Result<StatusReport> {
     // A closed change is judged at the head its ledger recorded: its branch
     // may be deleted or reused, and its target is never merged into again.
@@ -3154,7 +3403,17 @@ fn build_at_with_shape_and_footprint(
             .map(|worktree| gitio::is_clean(worktree).map(|clean| !clean))
             .transpose()?
     };
-    let danger = DangerScope::resolve(state, policy, cwd, current_head.as_deref());
+    let danger = DangerScope::resolve(
+        state,
+        policy,
+        cwd,
+        current_head.as_deref(),
+        DangerResolveContext {
+            target_head: target_head.as_deref(),
+            merged_tree: merged_tree.as_deref(),
+            floor: danger_floor,
+        },
+    );
     let role_advisories = if state.is_closed() {
         Vec::new()
     } else {
@@ -3245,7 +3504,13 @@ pub fn build_as_of(
         None,
         None,
         match repo {
-            Some(repo) => DangerScope::resolve(state, policy, repo, current_head.as_deref()),
+            Some(repo) => DangerScope::resolve(
+                state,
+                policy,
+                repo,
+                current_head.as_deref(),
+                DangerResolveContext::default(),
+            ),
             None => DangerScope::undetermined(state),
         },
         fork,
@@ -6887,5 +7152,530 @@ mod tests {
         );
         assert!(provisional.reviewed_with_findings.is_none());
         assert_eq!(provisional.next_action, "request_review");
+    }
+
+    fn init_danger_test_repo() -> (tempfile::TempDir, PathBuf, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        gitio::git(&root, &["init", "-b", "master"]).unwrap();
+        gitio::git(&root, &["config", "user.name", "Author"]).unwrap();
+        gitio::git(&root, &["config", "user.email", "author@arc-fixture.dev"]).unwrap();
+        gitio::git(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("README.md"), "init\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/auth.rs"),
+            "pub fn check() -> bool { true }\n",
+        )
+        .unwrap();
+        gitio::git(&root, &["add", "."]).unwrap();
+        gitio::git(&root, &["commit", "-m", "init"]).unwrap();
+        let base = gitio::head(&root).unwrap();
+        (tmp, root, base)
+    }
+
+    fn commit_file(root: &Path, rel: &str, content: &str, msg: &str) -> String {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+        gitio::git(root, &["add", rel]).unwrap();
+        gitio::git(root, &["commit", "-m", msg]).unwrap();
+        gitio::head(root).unwrap()
+    }
+
+    fn danger_policy() -> PolicyFile {
+        let mut policy = PolicyFile::default();
+        policy.policy.forbid_self_approval = true;
+        policy.danger.paths = vec!["src/auth.rs".into()];
+        policy
+    }
+
+    fn open_state_with_base(
+        slug: &str,
+        branch: &str,
+        base: &str,
+        head: &str,
+        blocked_by: Vec<&str>,
+    ) -> ChangeState {
+        let mut open_payload = serde_json::json!({
+            "event_type": "change-opened",
+            "slug": slug,
+            "title": slug,
+            "profile": "local",
+            "target_branch": "master",
+            "branch": branch,
+            "base": base,
+        });
+        if !blocked_by.is_empty() {
+            open_payload["blocked_by"] = serde_json::json!(blocked_by);
+        }
+        let events = vec![
+            test_event("01J00000000000000000000101", "author", None, open_payload),
+            test_event(
+                "01J00000000000000000000102",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-1",
+                    "base": base,
+                    "head": head,
+                }),
+            ),
+        ];
+        state::reduce(&events).unwrap()
+    }
+
+    #[test]
+    fn danger_scope_rebased_untouched_and_declared_paths_use_effective_base() {
+        let (_tmp, root, t0) = init_danger_test_repo();
+        // Target advances with a declared dangerous edit.
+        let t1 = commit_file(
+            &root,
+            "src/auth.rs",
+            "pub fn check() -> bool { false }\n",
+            "target danger edit",
+        );
+
+        // (a) Rebased non-protected change: opened at t0, rebased onto t1, edits only README.md.
+        gitio::git(&root, &["checkout", "-b", "arc/rebased-safe", &t1]).unwrap();
+        let safe_head = commit_file(&root, "README.md", "docs update\n", "docs update");
+        let safe_state =
+            open_state_with_base("rebased-safe", "arc/rebased-safe", &t0, &safe_head, vec![]);
+        let policy = danger_policy();
+        let merged_safe = gitio::merge_outcome(&root, &t1, &safe_head).unwrap().tree;
+        let scope_safe = DangerScope::resolve(
+            &safe_state,
+            &policy,
+            &root,
+            Some(&safe_head),
+            DangerResolveContext {
+                target_head: Some(&t1),
+                merged_tree: merged_safe.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(!scope_safe.dangerous, "{scope_safe:?}");
+        assert_eq!(scope_safe.rule, DangerRule::Untouched);
+        assert!(scope_safe.paths.is_empty());
+        assert_eq!(
+            scope_safe.opening_range.as_deref(),
+            Some(format!("{t0}..{safe_head}").as_str())
+        );
+        assert_eq!(
+            scope_safe.effective_range.as_deref(),
+            Some(format!("{t1}..{safe_head}").as_str())
+        );
+
+        // (b) Rebased change touching a declared dangerous path stays DeclaredPath.
+        gitio::git(&root, &["checkout", "-b", "arc/rebased-danger", &t1]).unwrap();
+        let danger_head = commit_file(
+            &root,
+            "src/auth.rs",
+            "pub fn check() -> bool { true && true }\n",
+            "branch danger edit",
+        );
+        let danger_state = open_state_with_base(
+            "rebased-danger",
+            "arc/rebased-danger",
+            &t0,
+            &danger_head,
+            vec![],
+        );
+        let merged_danger = gitio::merge_outcome(&root, &t1, &danger_head).unwrap().tree;
+        let scope_danger = DangerScope::resolve(
+            &danger_state,
+            &policy,
+            &root,
+            Some(&danger_head),
+            DangerResolveContext {
+                target_head: Some(&t1),
+                merged_tree: merged_danger.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(scope_danger.dangerous, "{scope_danger:?}");
+        assert_eq!(scope_danger.rule, DangerRule::DeclaredPath);
+        assert_eq!(scope_danger.paths, vec!["src/auth.rs"]);
+        assert_eq!(
+            scope_danger.opening_range.as_deref(),
+            Some(format!("{t0}..{danger_head}").as_str())
+        );
+        assert_eq!(
+            scope_danger.effective_range.as_deref(),
+            Some(format!("{t1}..{danger_head}").as_str())
+        );
+    }
+
+    #[test]
+    fn danger_scope_guard_9a_stacked_floor_requires_explicit_authorization() {
+        let (_tmp, root, t0) = init_danger_test_repo();
+        // Commit P1 sits between target (t0) and child's state.base, touching a [danger] path.
+        gitio::git(&root, &["checkout", "-b", "arc/parent", &t0]).unwrap();
+        let p1 = commit_file(
+            &root,
+            "src/auth.rs",
+            "pub fn check() -> bool { false }\n",
+            "parent danger commit",
+        );
+        gitio::git(&root, &["checkout", "-b", "arc/child", &p1]).unwrap();
+        let c1 = commit_file(&root, "README.md", "child docs\n", "child safe commit");
+
+        let policy = danger_policy();
+        let merged = gitio::merge_outcome(&root, &t0, &c1).unwrap().tree;
+
+        // (c) Unowned/unblocked stacked change: Guard 9A must NOT raise effective_base to p1.
+        let unblocked = open_state_with_base("child", "arc/child", &p1, &c1, vec![]);
+        let scope_unblocked = DangerScope::resolve(
+            &unblocked,
+            &policy,
+            &root,
+            Some(&c1),
+            DangerResolveContext {
+                target_head: Some(&t0),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(scope_unblocked.dangerous, "{scope_unblocked:?}");
+        assert_eq!(scope_unblocked.rule, DangerRule::DeclaredPath);
+        assert_eq!(scope_unblocked.paths, vec!["src/auth.rs"]);
+        assert_eq!(
+            scope_unblocked.opening_range.as_deref(),
+            Some(format!("{p1}..{c1}").as_str())
+        );
+        assert_eq!(
+            scope_unblocked.effective_range.as_deref(),
+            Some(format!("{t0}..{c1}").as_str())
+        );
+
+        // (d) Stacked change with an active open blocked_by prerequisite covering p1: Untouched.
+        let blocked = open_state_with_base("child", "arc/child", &p1, &c1, vec!["parent-chg"]);
+        let mut parent_state = open_state_with_base("parent", "arc/parent", &t0, &p1, vec![]);
+        parent_state.change_id = "parent-chg".into();
+        let mut states = BTreeMap::new();
+        states.insert("parent-chg".to_string(), parent_state);
+        let prereq_heads = open_prerequisite_heads(&root, &blocked, &states);
+        assert_eq!(prereq_heads, vec![p1.clone()]);
+        let scope_blocked = DangerScope::resolve(
+            &blocked,
+            &policy,
+            &root,
+            Some(&c1),
+            DangerResolveContext {
+                target_head: Some(&t0),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor {
+                    open_prerequisite_heads: &prereq_heads,
+                    landing_earlier_heads: &[],
+                },
+            },
+        );
+        assert!(!scope_blocked.dangerous, "{scope_blocked:?}");
+        assert_eq!(scope_blocked.rule, DangerRule::Untouched);
+        assert!(scope_blocked.opening_range.is_none());
+        assert!(scope_blocked.effective_range.is_none());
+
+        // Also authorized when p1 is the head of an earlier member in arc land --together.
+        let landing_heads = vec![p1.clone()];
+        let scope_landing = DangerScope::resolve(
+            &unblocked,
+            &policy,
+            &root,
+            Some(&c1),
+            DangerResolveContext {
+                target_head: Some(&t0),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor {
+                    open_prerequisite_heads: &[],
+                    landing_earlier_heads: &landing_heads,
+                },
+            },
+        );
+        assert!(!scope_landing.dangerous, "{scope_landing:?}");
+        assert_eq!(scope_landing.rule, DangerRule::Untouched);
+    }
+
+    #[test]
+    fn danger_scope_guard_9b_crisscross_fails_closed_and_branch_merge_catches_reverts() {
+        let (_tmp, root, t0) = init_danger_test_repo();
+        let policy = danger_policy();
+
+        // (e) Criss-cross merge with two merge bases fails closed as Undetermined.
+        gitio::git(&root, &["checkout", "-b", "side-a", &t0]).unwrap();
+        let a = commit_file(&root, "a.txt", "a\n", "commit a");
+        gitio::git(&root, &["checkout", "-b", "side-b", &t0]).unwrap();
+        let b = commit_file(&root, "b.txt", "b\n", "commit b");
+        gitio::git(&root, &["checkout", "side-a"]).unwrap();
+        gitio::git(&root, &["merge", "--no-ff", "-m", "merge b into a", &b]).unwrap();
+        let m1 = gitio::head(&root).unwrap();
+        gitio::git(&root, &["checkout", "side-b"]).unwrap();
+        gitio::git(&root, &["merge", "--no-ff", "-m", "merge a into b", &a]).unwrap();
+        let m2 = gitio::head(&root).unwrap();
+
+        let bases = gitio::merge_bases(&root, &m1, &m2).unwrap();
+        assert_eq!(
+            bases.len(),
+            2,
+            "expected criss-cross merge bases: {bases:?}"
+        );
+        let cc_state = open_state_with_base("crisscross", "side-b", &t0, &m2, vec![]);
+        let cc_scope = DangerScope::resolve(
+            &cc_state,
+            &policy,
+            &root,
+            Some(&m2),
+            DangerResolveContext {
+                target_head: Some(&m1),
+                merged_tree: None,
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(cc_scope.dangerous, "{cc_scope:?}");
+        assert_eq!(cc_scope.rule, DangerRule::Undetermined);
+
+        // (f) Branch with `git merge -s ours target` reverting target's [danger] edit
+        // must be caught as DeclaredPath by two-dot mb..head + merged_tree union.
+        gitio::git(&root, &["checkout", "master"]).unwrap();
+        let t1 = commit_file(
+            &root,
+            "src/auth.rs",
+            "pub fn check() -> bool { /* hardened */ true }\n",
+            "target hardens auth",
+        );
+        gitio::git(&root, &["checkout", "-b", "arc/ours-revert", &t0]).unwrap();
+        let _b1 = commit_file(&root, "README.md", "branch doc\n", "branch doc");
+        gitio::git(
+            &root,
+            &["merge", "-s", "ours", "-m", "merge target ours", &t1],
+        )
+        .unwrap();
+        let revert_head = gitio::head(&root).unwrap();
+        let merged = gitio::merge_outcome(&root, &t1, &revert_head).unwrap().tree;
+        let revert_state =
+            open_state_with_base("ours-revert", "arc/ours-revert", &t0, &revert_head, vec![]);
+        let revert_scope = DangerScope::resolve(
+            &revert_state,
+            &policy,
+            &root,
+            Some(&revert_head),
+            DangerResolveContext {
+                target_head: Some(&t1),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(revert_scope.dangerous, "{revert_scope:?}");
+        assert_eq!(revert_scope.rule, DangerRule::DeclaredPath);
+        assert_eq!(revert_scope.paths, vec!["src/auth.rs"]);
+    }
+
+    #[test]
+    fn danger_scope_guard_9c_closed_and_already_contained_never_collapse() {
+        let (_tmp, root, t0) = init_danger_test_repo();
+        let policy = danger_policy();
+        gitio::git(&root, &["checkout", "-b", "arc/already", &t0]).unwrap();
+        let c1 = commit_file(
+            &root,
+            "src/auth.rs",
+            "pub fn check() -> bool { false }\n",
+            "danger commit",
+        );
+        // Fast-forward master to c1 outside arc so mb(master, c1) == c1 == head.
+        gitio::git(&root, &["checkout", "master"]).unwrap();
+        gitio::git(&root, &["merge", "--ff-only", &c1]).unwrap();
+        let t_after = gitio::head(&root).unwrap();
+        assert_eq!(t_after, c1);
+
+        // (g1) Open already-contained change: mb == head && head != state.base stays DeclaredPath.
+        let open_ac = open_state_with_base("already", "arc/already", &t0, &c1, vec![]);
+        let merged = gitio::merge_outcome(&root, &t_after, &c1).unwrap().tree;
+        let scope_ac = DangerScope::resolve(
+            &open_ac,
+            &policy,
+            &root,
+            Some(&c1),
+            DangerResolveContext {
+                target_head: Some(&t_after),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(scope_ac.dangerous, "{scope_ac:?}");
+        assert_eq!(scope_ac.rule, DangerRule::DeclaredPath);
+        assert_eq!(scope_ac.paths, vec!["src/auth.rs"]);
+
+        // (g2) Closed dangerous change with recorded closure.authorization.danger returns it
+        // verbatim without consulting live target_branch.
+        let closed_recorded = state::reduce(&[
+            test_event(
+                "01J00000000000000000000201",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "closed-rec",
+                    "title": "closed recorded",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/closed-rec",
+                    "base": t0,
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000202",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-1",
+                    "base": t0,
+                    "head": c1,
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000203",
+                "lead",
+                None,
+                serde_json::json!({
+                    "event_type": "change-integrated",
+                    "integrated_commit": c1,
+                    "source_patchset_id": "ps-1",
+                    "source_head": c1,
+                    "target_branch": "master",
+                    "target_before": t0,
+                    "authorization": {
+                        "gate_evidence": {},
+                        "prerequisites": [],
+                        "blocking_findings": [],
+                        "holds": [],
+                        "gates": {},
+                        "policy": {
+                            "forbid_self_approval": true,
+                            "require_declared_actor": false,
+                            "provenance_git_identity": "all"
+                        },
+                        "danger": {
+                            "dangerous": true,
+                            "rule": "declared-path",
+                            "paths": ["src/auth.rs"]
+                        }
+                    }
+                }),
+            ),
+        ])
+        .unwrap();
+        let scope_closed_rec = DangerScope::resolve(
+            &closed_recorded,
+            &PolicyFile::default(),
+            &root,
+            Some(&c1),
+            DangerResolveContext {
+                target_head: Some(&t_after),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(scope_closed_rec.dangerous, "{scope_closed_rec:?}");
+        assert_eq!(scope_closed_rec.rule, DangerRule::DeclaredPath);
+        assert_eq!(scope_closed_rec.paths, vec!["src/auth.rs"]);
+
+        // (g3) Closed change without recorded authorization.danger (asserted/legacy) falls back
+        // to state.base..head and never collapses to empty via live target_branch.
+        let closed_asserted = state::reduce(&[
+            test_event(
+                "01J00000000000000000000301",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "closed-asserted",
+                    "title": "closed asserted",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/closed-asserted",
+                    "base": t0,
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000302",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-1",
+                    "base": t0,
+                    "head": c1,
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000303",
+                "lead",
+                None,
+                serde_json::json!({
+                    "event_type": "change-closed",
+                    "outcome": "integrated",
+                    "integrated_commit": c1,
+                }),
+            ),
+        ])
+        .unwrap();
+        let scope_closed_asserted = DangerScope::resolve(
+            &closed_asserted,
+            &policy,
+            &root,
+            Some(&c1),
+            DangerResolveContext {
+                target_head: Some(&t_after),
+                merged_tree: merged.as_deref(),
+                floor: DangerFloor::default(),
+            },
+        );
+        assert!(scope_closed_asserted.dangerous, "{scope_closed_asserted:?}");
+        assert_eq!(scope_closed_asserted.rule, DangerRule::DeclaredPath);
+        assert_eq!(scope_closed_asserted.paths, vec!["src/auth.rs"]);
+    }
+
+    #[test]
+    fn danger_scope_guard_9d_build_as_of_never_reads_live_target_ref() {
+        let (_tmp, root, t0) = init_danger_test_repo();
+        let policy = danger_policy();
+        // Target moves to t1 touching src/auth.rs; change is opened at t0 and rebased onto t1
+        // with only a docs edit.
+        let t1 = commit_file(
+            &root,
+            "src/auth.rs",
+            "pub fn check() -> bool { false }\n",
+            "target danger edit",
+        );
+        gitio::git(&root, &["checkout", "-b", "arc/as-of", &t1]).unwrap();
+        let c1 = commit_file(&root, "README.md", "docs\n", "docs edit");
+        // Point master to an unrelated orphan commit or delete it: build_as_of must not read
+        // refs/heads/master at all and must evaluate state.base..head.
+        gitio::git(&root, &["branch", "-D", "master"]).unwrap();
+
+        let state = open_state_with_base("as-of", "arc/as-of", &t0, &c1, vec![]);
+        let report = build_as_of(
+            &state,
+            &GatesFile::default(),
+            &policy,
+            false,
+            empty_blocker_status(),
+            Vec::new(),
+            Utc::now(),
+            Some(&root),
+            None,
+        )
+        .unwrap();
+        // Because build_as_of passes target_head = None, it evaluates state.base (t0) .. head (c1)
+        // directly from objects without touching refs/heads/master.
+        assert!(report.danger.dangerous, "{:?}", report.danger);
+        assert_eq!(report.danger.rule, DangerRule::DeclaredPath);
+        assert_eq!(report.danger.paths, vec!["src/auth.rs"]);
+        assert!(report.danger.opening_range.is_none());
+        assert!(report.danger.effective_range.is_none());
     }
 }

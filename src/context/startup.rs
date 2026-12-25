@@ -1611,7 +1611,19 @@ fn local_status(
         guards(&replay, "recorded", view);
         return Ok(None);
     }
-    let mut report = status::build(state, cwd, &declarations, dependencies, blocks, fork)?;
+    let open_prereq_heads = status::open_prerequisite_heads(cwd, state, states);
+    let mut report = status::build_with_floor(
+        state,
+        cwd,
+        &declarations,
+        dependencies,
+        blocks,
+        fork,
+        status::DangerFloor {
+            open_prerequisite_heads: &open_prereq_heads,
+            landing_earlier_heads: &[],
+        },
+    )?;
     guards(&report, "live", view);
     if evidence_only {
         return Ok(Some((report, Projection::EvidenceOnly)));

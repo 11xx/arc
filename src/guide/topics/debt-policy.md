@@ -19,6 +19,38 @@ DANGER PATHS, POLICY LAYERING AND RECEIVER AUTHORITY
   Declaring `.arc/gates.toml` and `.arc/policy.toml` dangerous holds edits
   to these rules to that bar.
 
+  Effective protected-path range for `[danger] paths`:
+  - Open change with a resolved target head: arc resolves all merge bases via
+    `git merge-base --all <target_head> <head>`. Any lookup error or non-unique
+    merge base (including criss-cross merges with two or more merge bases) fails
+    closed as `undetermined` (dangerous). When the unique merge base `mb` equals
+    `head` while `head != state.base` (an open `already-contained` branch),
+    arc never collapses to an empty `head..head` diff and evaluates
+    `state.base..head` instead. Otherwise `effective_base` is `mb`, except that
+    a stacked floor `effective_base = state.base` is allowed only when
+    `mb != state.base`, `mb` is an ancestor of `state.base`, `state.base` is an
+    ancestor of `head`, and `state.base` is explicitly authorized because either
+    `state.base` is an ancestor of an active open `blocked_by` prerequisite's
+    live branch head (falling back to its latest patchset head) or `state.base`
+    equals the head of an earlier member in an atomic `arc land --together`
+    plan. Arc evaluates exact two-dot tree diffs `effective_base..head` (with
+    renames disabled so renames, merge conflict resolutions, and `-s ours`
+    reverts cannot hide protected edits) unioned with `target_head..merged_tree`
+    when a clean prospective merged tree exists (excluding paths already inside
+    `mb..state.base` when an authorized stacked floor applies, while still
+    catching target-induced merge edits outside the prerequisite's range). Any
+    diff failure fails closed as `undetermined`.
+  - Closed change or `--at` historical replay: live `target_branch` is never
+    consulted. A closed change returns its recorded `closure.authorization.danger`
+    when present, otherwise evaluates two-dot `closure.range_base..head` (when
+    present and non-degenerate) or `state.base..head`. An open change replayed
+    with `--at` (or with no resolved target head) evaluates two-dot
+    `state.base..head`.
+  - Whenever `effective_base != state.base`, `danger` carries both
+    `opening_range` (`state.base..head`) and `effective_range`
+    (`effective_base..head`) in `arc status --json`, `arc check --json`, and
+    human `arc show` / `arc check` diagnostics.
+
   Required booleans apply when either policy enables them, danger and safe
   declarations combine with danger taking priority, debt thresholds use the
   stricter value, and `per-actor` provenance applies when either file selects

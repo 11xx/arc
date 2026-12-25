@@ -1120,11 +1120,29 @@ impl Ctx {
         target: &str,
         shape: crate::integration::Shape,
     ) -> Result<StatusReport> {
+        self.report_for_landing_member(store, state, target, shape, &[])
+    }
+
+    pub(crate) fn report_for_landing_member(
+        &self,
+        store: &Store,
+        state: &ChangeState,
+        target: &str,
+        shape: crate::integration::Shape,
+        landing_earlier_heads: &[String],
+    ) -> Result<StatusReport> {
         gitio::forget_mutable_answers();
         let mut selected = state.clone();
         selected.target_branch = target.to_string();
         let declarations = crate::declarations::for_change(&self.cwd, &selected)?;
-        self.integration_report_with_declarations(store, &selected, shape, declarations, None)
+        self.integration_report_with_declarations_and_landing_heads(
+            store,
+            &selected,
+            shape,
+            declarations,
+            None,
+            landing_earlier_heads,
+        )
     }
 
     /// The report an integration decides on. A declared environment probe
@@ -1196,11 +1214,31 @@ impl Ctx {
         declarations: crate::declarations::Declarations,
         evaluate: Option<status::CreateEvaluationCheckout<'_>>,
     ) -> Result<StatusReport> {
+        self.integration_report_with_declarations_and_landing_heads(
+            store,
+            state,
+            shape,
+            declarations,
+            evaluate,
+            &[],
+        )
+    }
+
+    fn integration_report_with_declarations_and_landing_heads(
+        &self,
+        store: &Store,
+        state: &ChangeState,
+        shape: crate::integration::Shape,
+        declarations: crate::declarations::Declarations,
+        evaluate: Option<status::CreateEvaluationCheckout<'_>>,
+        landing_earlier_heads: &[String],
+    ) -> Result<StatusReport> {
         let mut selected = state.clone();
         selected.set_review_context(declarations.review_context.clone());
         let state = &selected;
         let states = store.readable_states_shared()?;
-        let mut report = status::build_at_with_shape(
+        let open_prereq_heads = status::open_prerequisite_heads(&self.cwd, state, &states);
+        let mut report = status::build_at_with_shape_and_floor(
             state,
             &self.cwd,
             &declarations.gates,
@@ -1212,6 +1250,10 @@ impl Ctx {
             fork::fork_slug_for_branch(&self.cwd, &state.branch)?,
             shape,
             evaluate,
+            status::DangerFloor {
+                open_prerequisite_heads: &open_prereq_heads,
+                landing_earlier_heads,
+            },
         )?;
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, &states,
@@ -1262,10 +1304,31 @@ impl Ctx {
         let dep_status = dependency_status(state, states);
         let blocks = changes_blocked_by(&state.change_id, states);
         let fork = fork::fork_slug_for_branch(&self.cwd, &state.branch)?;
+        let open_prereq_heads = status::open_prerequisite_heads(&self.cwd, state, states);
+        let floor = status::DangerFloor {
+            open_prerequisite_heads: &open_prereq_heads,
+            landing_earlier_heads: &[],
+        };
         let mut report = if listing {
-            status::build_for_listing(state, &self.cwd, &declarations, dep_status, blocks, fork)?
+            status::build_for_listing_with_floor(
+                state,
+                &self.cwd,
+                &declarations,
+                dep_status,
+                blocks,
+                fork,
+                floor,
+            )?
         } else {
-            status::build(state, &self.cwd, &declarations, dep_status, blocks, fork)?
+            status::build_with_floor(
+                state,
+                &self.cwd,
+                &declarations,
+                dep_status,
+                blocks,
+                fork,
+                floor,
+            )?
         };
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, states,

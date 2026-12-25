@@ -2550,3 +2550,235 @@ fn sessionless_review_warns_for_the_represented_model_only() {
         }
     }
 }
+
+/// Invariant I6: An implementer's own read cannot count as independent clearance.
+///
+/// Bad state: resolving `[danger] paths` over `state.base..head` misclassifies
+/// a rebased non-protected change as dangerous after target-only protected
+/// edits, OR raising `effective_base` to an unowned `state.base` lets a stacked
+/// change sitting on an unblocked `[danger]` commit between target and
+/// `state.base` bypass `forbid_self_approval` and clear itself.
+///
+/// Verifies all three boundaries in one repository:
+/// 1. Target-only `[danger]` commit before `merge_base(target, head)` leaves a
+///    rebased non-protected change `untouched` with dual-range diagnostics
+///    (`opening_range` and `effective_range`).
+/// 2. A rebased change modifying a `[danger]` path stays `declared-path` and
+///    refuses self-approval under `forbid_self_approval`.
+/// 3. A stacked change sitting on an unowned/unblocked `[danger]` commit
+///    between `target` and `state.base` stays `declared-path`, reports both
+///    `opening_range` and `effective_range`, and refuses self-approval.
+#[test]
+fn effective_danger_range_rebased_and_stacked_floor_guards() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\n\n[danger]\npaths = [\"src/auth.rs\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    fs::write(
+        repo.root.join("src/auth.rs"),
+        "pub fn verify() -> bool { true }\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", "."]);
+    git(&repo.root, &["commit", "-m", "policy and initial auth"]);
+    let t0 = repo.head(&repo.root);
+
+    // Open two changes at t0 before target advances.
+    stdout(repo.arc(&repo.root).args(["begin", "rebased-safe"]));
+    let wt_safe = repo.home.join(".worktrees/repo-rebased-safe");
+    stdout(repo.arc(&repo.root).args(["begin", "rebased-danger"]));
+    let wt_danger = repo.home.join(".worktrees/repo-rebased-danger");
+
+    // Target advances with a target-only [danger] commit t1.
+    repo.commit(
+        &repo.root,
+        "src/auth.rs",
+        "pub fn verify() -> bool { /* target edit */ true }\n",
+        "feat(target): touch protected auth",
+    );
+    let t1 = repo.head(&repo.root);
+
+    // Case 1: rebased-safe edits only README.md and rebases onto t1.
+    repo.commit(&wt_safe, "README.md", "docs update\n", "docs: safe update");
+    git(&wt_safe, &["rebase", &t1]);
+    let safe_head = repo.head(&wt_safe);
+    stdout(
+        repo.arc(&wt_safe)
+            .env("ARC_ACTOR", "Author-A")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_MODEL", MODEL_A)
+            .args(["snapshot", "rebased-safe"]),
+    );
+    repo.arc(&wt_safe)
+        .env("ARC_ACTOR", "Author-A")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", MODEL_A)
+        .args(["review", "rebased-safe", "--verdict", "approved"])
+        .assert()
+        .success();
+
+    let safe_status = status(&repo, "rebased-safe");
+    assert_eq!(safe_status["danger"]["dangerous"], false, "{safe_status}");
+    assert_eq!(safe_status["danger"]["rule"], "untouched", "{safe_status}");
+    assert_eq!(
+        safe_status["danger"]["opening_range"],
+        format!("{t0}..{safe_head}"),
+        "{safe_status}"
+    );
+    assert_eq!(
+        safe_status["danger"]["effective_range"],
+        format!("{t1}..{safe_head}"),
+        "{safe_status}"
+    );
+    let safe_check = json_stdout(repo.arc(&wt_safe).args(["check", "rebased-safe", "--json"]));
+    assert_eq!(safe_check["ready"], true, "{safe_check}");
+    assert_eq!(safe_check["danger"]["rule"], "untouched", "{safe_check}");
+    assert_eq!(
+        safe_check["danger"]["opening_range"],
+        format!("{t0}..{safe_head}"),
+        "{safe_check}"
+    );
+    assert_eq!(
+        safe_check["danger"]["effective_range"],
+        format!("{t1}..{safe_head}"),
+        "{safe_check}"
+    );
+    let safe_check_text = stdout(repo.arc(&wt_safe).args(["check", "rebased-safe"]));
+    assert!(
+        safe_check_text.contains(&format!("opening range {t0}..{safe_head}"))
+            && safe_check_text.contains(&format!("effective range {t1}..{safe_head}")),
+        "{safe_check_text}"
+    );
+
+    // Case 2: rebased-danger modifies src/auth.rs on top of t1 and must refuse self-approval.
+    git(&wt_danger, &["rebase", &t1]);
+    repo.commit(
+        &wt_danger,
+        "src/auth.rs",
+        "pub fn verify() -> bool { /* branch danger edit */ false }\n",
+        "feat: modify protected auth",
+    );
+    let danger_head = repo.head(&wt_danger);
+    stdout(
+        repo.arc(&wt_danger)
+            .env("ARC_ACTOR", "Author-A")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_MODEL", MODEL_A)
+            .args(["snapshot", "rebased-danger"]),
+    );
+    repo.arc(&wt_danger)
+        .env("ARC_ACTOR", "Author-A")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", MODEL_A)
+        .args(["review", "rebased-danger", "--verdict", "approved"])
+        .assert()
+        .success();
+
+    let danger_check_out = repo
+        .arc(&wt_danger)
+        .args(["check", "rebased-danger", "--json"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let danger_check: serde_json::Value = serde_json::from_slice(&danger_check_out).unwrap();
+    assert_eq!(danger_check["ready"], false, "{danger_check}");
+    assert_eq!(danger_check["danger"]["dangerous"], true, "{danger_check}");
+    assert_eq!(
+        danger_check["danger"]["rule"], "declared-path",
+        "{danger_check}"
+    );
+    assert_eq!(
+        danger_check["danger"]["paths"],
+        serde_json::json!(["src/auth.rs"]),
+        "{danger_check}"
+    );
+    assert_eq!(
+        danger_check["danger"]["opening_range"],
+        format!("{t0}..{danger_head}"),
+        "{danger_check}"
+    );
+    assert_eq!(
+        danger_check["danger"]["effective_range"],
+        format!("{t1}..{danger_head}"),
+        "{danger_check}"
+    );
+
+    // Case 3: stacked change sitting on an unowned/unblocked [danger] commit P1 between
+    // target (t1) and state.base (P1) must stay declared-path and refuse self-approval.
+    git(&repo.root, &["checkout", "-b", "unowned-parent", &t1]);
+    repo.commit(
+        &repo.root,
+        "src/auth.rs",
+        "pub fn verify() -> bool { /* unowned danger commit */ false }\n",
+        "feat: unowned danger commit",
+    );
+    let p1 = repo.head(&repo.root);
+    git(&repo.root, &["checkout", "master"]);
+
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "stacked-unowned", "--base", &p1]),
+    );
+    let wt_stacked = repo.home.join(".worktrees/repo-stacked-unowned");
+    repo.commit(
+        &wt_stacked,
+        "README.md",
+        "stacked safe doc\n",
+        "docs: stacked safe edit",
+    );
+    let stacked_head = repo.head(&wt_stacked);
+    stdout(
+        repo.arc(&wt_stacked)
+            .env("ARC_ACTOR", "Author-A")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_MODEL", MODEL_A)
+            .args(["snapshot", "stacked-unowned"]),
+    );
+    repo.arc(&wt_stacked)
+        .env("ARC_ACTOR", "Author-A")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", MODEL_A)
+        .args(["review", "stacked-unowned", "--verdict", "approved"])
+        .assert()
+        .success();
+
+    let stacked_check_out = repo
+        .arc(&wt_stacked)
+        .args(["check", "stacked-unowned", "--json"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let stacked_check: serde_json::Value = serde_json::from_slice(&stacked_check_out).unwrap();
+    assert_eq!(stacked_check["ready"], false, "{stacked_check}");
+    assert_eq!(
+        stacked_check["danger"]["dangerous"], true,
+        "{stacked_check}"
+    );
+    assert_eq!(
+        stacked_check["danger"]["rule"], "declared-path",
+        "{stacked_check}"
+    );
+    assert_eq!(
+        stacked_check["danger"]["paths"],
+        serde_json::json!(["src/auth.rs"]),
+        "{stacked_check}"
+    );
+    assert_eq!(
+        stacked_check["danger"]["opening_range"],
+        format!("{p1}..{stacked_head}"),
+        "{stacked_check}"
+    );
+    assert_eq!(
+        stacked_check["danger"]["effective_range"],
+        format!("{t1}..{stacked_head}"),
+        "{stacked_check}"
+    );
+}

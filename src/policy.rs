@@ -285,6 +285,19 @@ impl Danger {
         hits
     }
 
+    /// Raw Git paths matched against declared dangerous patterns, sorted and
+    /// deduplicated as lossy UTF-8 strings.
+    pub fn matching_bytes<'a>(&self, changed: impl IntoIterator<Item = &'a [u8]>) -> Vec<String> {
+        let mut hits: Vec<String> = changed
+            .into_iter()
+            .filter(|path| self.is_dangerous_bytes(path))
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect();
+        hits.sort();
+        hits.dedup();
+        hits
+    }
+
     pub fn is_declared(&self) -> bool {
         !self.paths.is_empty()
     }
