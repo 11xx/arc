@@ -283,6 +283,9 @@ struct SessionLiveness {
     /// For an executor, how many of its bound dispatches have a recorded
     /// run end, of how many.
     runs: Option<(usize, usize)>,
+    /// A dispatch has no run end in a ledger that was read whole. A missing
+    /// end in a ledger with unreadable records says nothing about running.
+    open_run: bool,
     incomplete: Option<String>,
 }
 
@@ -305,6 +308,7 @@ impl SessionLiveness {
             fresh,
             retained: measured.retained_liveness.clone(),
             runs: None,
+            open_run: false,
             incomplete,
         }
     }
@@ -354,6 +358,7 @@ impl SessionLiveness {
             fresh,
             retained: measured.retained_liveness.clone(),
             runs: Some((spans.len() - open.len(), spans.len())),
+            open_run: !open.is_empty() && repository_complete,
             incomplete,
         }
     }
@@ -361,11 +366,7 @@ impl SessionLiveness {
     /// The figure is incomplete because the session is still running: listed
     /// by agent-status, or an executor with a dispatch that has not ended.
     fn running(&self) -> bool {
-        self.incomplete.is_some()
-            && (self.fresh == Liveness::Live
-                || self
-                    .runs
-                    .is_some_and(|(ended, dispatches)| ended < dispatches))
+        self.incomplete.is_some() && (self.fresh == Liveness::Live || self.open_run)
     }
 
     fn json(&self) -> Value {
@@ -4956,8 +4957,16 @@ fn read_ledger(snapshot: &LedgerSnapshot, selection: &Selection, assigned: &Assi
     // from it, which makes the lander each member's integrator.
     for change_id in &snapshot.change_ids {
         let derived = snapshot.landings.derived_events(change_id);
-        for event in crate::landing::with_derived(snapshot.events(change_id), derived) {
-            note(&event, WorkKey::Change(change_id.clone()));
+        let recorded = snapshot.events(change_id);
+        let merged;
+        let events = if derived.is_empty() {
+            recorded
+        } else {
+            merged = crate::landing::with_derived(recorded, derived);
+            merged.as_slice()
+        };
+        for event in events {
+            note(event, WorkKey::Change(change_id.clone()));
         }
     }
     for (key, person) in &mut ledger.people {
@@ -9468,6 +9477,8 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
             false,
         );
         assert!(repo_gap_unknown.incomplete.is_some());
+        assert!(!repo_gap_unknown.running());
+        assert!(with_repo_complete.running());
         assert_eq!(repo_gap_unknown.json()["final"], false);
 
         let repo_gap_stale_retained = SessionLiveness::executor(
@@ -9481,6 +9492,7 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
             Some(RETAINED_BEFORE_END)
         );
         assert_eq!(repo_gap_stale_retained.json()["final"], false);
+        assert!(!repo_gap_stale_retained.running());
 
         // Fresh read with agent-status confirming Ended is final even when
         // repository scope had an unreadable record.

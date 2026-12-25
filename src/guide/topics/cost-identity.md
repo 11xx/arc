@@ -81,7 +81,8 @@
     end` has ended, and one with a dispatch that has none is still running
     and incomplete as of its frontier, naming the open dispatch. An
     agent-status listing makes an executor live either way. When unreadable
-    ledger records could hold the missing end, only a listing qualifies it.
+    ledger records could hold the missing end, only a listing makes it
+    live; otherwise its figure is unfinished, not running.
     An executor's facts retained before its last run ended stay incomplete;
     facts retained after it, or while agent-status answered ended, are
     final. arc works fully without agent-status. A session may

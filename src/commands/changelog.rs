@@ -292,20 +292,14 @@ enum WriteOutcome {
     Unrecorded(Vec<String>),
 }
 
-/// Whether `tag` names a release tag rather than a checkpoint (`checkpoint/*`)
-/// or other non-release tag. Release tags carry no `/` namespace and begin
-/// with a version digit (optionally preceded by `v`).
+/// Whether `tag` marks a release. Arc writes `checkpoint/*` itself; every other
+/// name is the repository's own convention and stays a boundary.
 fn is_release_tag(tag: &str) -> bool {
-    if tag.contains('/') {
-        return false;
-    }
-    let rest = tag.strip_prefix('v').unwrap_or(tag);
-    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    !tag.starts_with("checkpoint/")
 }
 
 /// Resolve the latest release tag reachable from `HEAD`, ignoring
-/// `checkpoint/*` and other non-release tags so checkpoints never hide
-/// unreleased changes.
+/// `checkpoint/*` so checkpoints never hide unreleased changes.
 fn latest_release_tag(cwd: &Path) -> Result<Option<String>> {
     let Some(latest) = gitio::latest_tag(cwd)? else {
         return Ok(None);
@@ -318,14 +312,8 @@ fn latest_release_tag(cwd: &Path) -> Result<Option<String>> {
             "describe",
             "--tags",
             "--abbrev=0",
-            "--match",
-            "v[0-9]*",
-            "--match",
-            "[0-9]*",
             "--exclude",
             "checkpoint/*",
-            "--exclude",
-            "*/*",
         ])
         .current_dir(cwd)
         .counted_output()
@@ -2086,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_release_tag_excludes_checkpoint_and_non_release_tags() {
+    fn latest_release_tag_skips_checkpoints_and_keeps_every_release_spelling() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = init_git_repo(&tmp);
         empty_commit(&root, "first");
@@ -2095,13 +2083,11 @@ mod tests {
         crate::gitio::git(&root, &["tag", "-a", "-m", "cp", "checkpoint/only"]).unwrap();
         assert_eq!(super::latest_release_tag(&root).unwrap(), None);
 
-        // Tag a release on the first commit, advance, and add checkpoint and
-        // non-release tags on the newer commit; the boundary stays at v0.1.0.
+        // Tag a release on the first commit, advance, and add a checkpoint on
+        // the newer commit; the boundary stays at v0.1.0.
         crate::gitio::git(&root, &["tag", "v0.1.0"]).unwrap();
         empty_commit(&root, "second");
         crate::gitio::git(&root, &["tag", "-a", "-m", "rc", "checkpoint/rc1"]).unwrap();
-        crate::gitio::git(&root, &["tag", "wip"]).unwrap();
-        crate::gitio::git(&root, &["tag", "notes/save"]).unwrap();
         assert_eq!(
             super::latest_release_tag(&root).unwrap().as_deref(),
             Some("v0.1.0")
@@ -2116,6 +2102,19 @@ mod tests {
             super::latest_release_tag(&root).unwrap().as_deref(),
             Some("2026.12.25")
         );
+
+        // A repository's own spelling is a boundary, with a namespace or not,
+        // and a later checkpoint does not hide it.
+        for tag in ["release-1.0", "release/v1.1"] {
+            crate::gitio::git(&root, &["tag", tag]).unwrap();
+            empty_commit(&root, tag);
+            let checkpoint = format!("checkpoint/after-{}", tag.replace('/', "-"));
+            crate::gitio::git(&root, &["tag", "-a", "-m", "cp", &checkpoint]).unwrap();
+            assert_eq!(
+                super::latest_release_tag(&root).unwrap().as_deref(),
+                Some(tag)
+            );
+        }
     }
 
     #[test]
