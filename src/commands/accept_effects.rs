@@ -75,7 +75,7 @@ pub(super) struct PendingBinding {
     pub binding_event_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PackIndexStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -83,10 +83,16 @@ struct PackIndexStamp {
     ino: u64,
 }
 
+type PackIndexCacheKey = (PathBuf, PackIndexStamp);
+type PackIndexCache = BTreeMap<PackIndexCacheKey, std::sync::Arc<Vec<String>>>;
+
+static PACK_INDEX_CACHE: std::sync::OnceLock<std::sync::Mutex<PackIndexCache>> =
+    std::sync::OnceLock::new();
+
 #[derive(Clone, Debug)]
 struct OdbSnapshot {
     loose: BTreeSet<String>,
-    packs: BTreeMap<PathBuf, PackIndexStamp>,
+    packs: BTreeMap<PathBuf, (PackIndexStamp, std::sync::Arc<Vec<String>>)>,
 }
 
 #[derive(Default)]
@@ -102,17 +108,7 @@ pub(super) struct Observation {
 }
 
 fn objects_directory(cwd: &Path) -> Result<PathBuf> {
-    match std::env::var_os("GIT_OBJECT_DIRECTORY").filter(|value| !value.is_empty()) {
-        Some(raw) => {
-            let path = PathBuf::from(raw);
-            Ok(if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            })
-        }
-        None => Ok(gitio::common_dir(cwd)?.join("objects")),
-    }
+    Ok(gitio::common_dir(cwd)?.join("objects"))
 }
 
 fn is_lower_hex(value: &str) -> bool {
@@ -164,15 +160,14 @@ fn observe_odb(cwd: &Path) -> Result<OdbSnapshot> {
                     continue;
                 }
                 let meta = entry.metadata()?;
-                packs.insert(
-                    path,
-                    PackIndexStamp {
-                        len: meta.len(),
-                        modified: meta.modified().ok(),
-                        dev: meta.dev(),
-                        ino: meta.ino(),
-                    },
-                );
+                let stamp = PackIndexStamp {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                };
+                let oids = cached_pack_index_oids(cwd, &path, &stamp)?;
+                packs.insert(path, (stamp, oids));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -246,43 +241,70 @@ fn parse_pack_index_v2(bytes: &[u8]) -> Option<Vec<String>> {
 fn read_pack_index_oids(cwd: &Path, path: &Path) -> Result<Vec<String>> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("cannot read pack index {}", path.display()))?;
-    if let Some(oids) = parse_pack_index_v2(&bytes) {
-        return Ok(oids);
+    let mut oids = if let Some(oids) = parse_pack_index_v2(&bytes) {
+        oids
+    } else {
+        let stdout = gitio::git_piped(cwd, &["show-index"], &bytes)
+            .with_context(|| format!("cannot inspect pack index {}", path.display()))?;
+        let stdout = String::from_utf8_lossy(&stdout);
+        stdout
+            .lines()
+            .map(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .map(str::to_string)
+                    .context("malformed git show-index output")
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    oids.sort();
+    Ok(oids)
+}
+
+fn cached_pack_index_oids(
+    cwd: &Path,
+    path: &Path,
+    stamp: &PackIndexStamp,
+) -> Result<std::sync::Arc<Vec<String>>> {
+    let cache = PACK_INDEX_CACHE.get_or_init(Default::default);
+    let key = (path.to_path_buf(), stamp.clone());
+    if let Some(oids) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(std::sync::Arc::clone(oids));
     }
-    let stdout = gitio::git_piped(cwd, &["show-index"], &bytes)
-        .with_context(|| format!("cannot inspect pack index {}", path.display()))?;
-    let stdout = String::from_utf8_lossy(&stdout);
-    stdout
-        .lines()
-        .map(|line| {
-            line.split_whitespace()
-                .nth(1)
-                .map(str::to_string)
-                .context("malformed git show-index output")
+    let oids = std::sync::Arc::new(read_pack_index_oids(cwd, path)?);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(key, std::sync::Arc::clone(&oids));
+    Ok(oids)
+}
+
+fn in_before_odb(before: &OdbSnapshot, oid: &str) -> bool {
+    before.loose.contains(oid)
+        || before.packs.values().any(|(_, oids)| {
+            oids.binary_search_by(|entry| entry.as_str().cmp(oid))
+                .is_ok()
         })
-        .collect()
 }
 
 fn diff_odb(cwd: &Path, before: &OdbSnapshot, after: &OdbSnapshot) -> Result<Vec<ObjectEffect>> {
-    let mut new_oids: BTreeSet<String> = after.loose.difference(&before.loose).cloned().collect();
-    let changed_packs: Vec<&PathBuf> = after
-        .packs
-        .iter()
-        .filter(|(path, stamp)| before.packs.get(*path) != Some(*stamp))
-        .map(|(path, _)| path)
+    let mut new_oids: BTreeSet<String> = after
+        .loose
+        .difference(&before.loose)
+        .filter(|oid| !in_before_odb(before, oid))
+        .cloned()
         .collect();
-    if !changed_packs.is_empty() {
-        let mut prior_pack_oids = BTreeSet::new();
-        for (path, stamp) in &before.packs {
-            if after.packs.get(path) == Some(stamp) {
-                prior_pack_oids.extend(read_pack_index_oids(cwd, path)?);
-            }
+    for (path, (stamp, oids)) in &after.packs {
+        if before.packs.get(path).map(|(prior, _)| prior) == Some(stamp) {
+            continue;
         }
-        for path in changed_packs {
-            for oid in read_pack_index_oids(cwd, path)? {
-                if !before.loose.contains(&oid) && !prior_pack_oids.contains(&oid) {
-                    new_oids.insert(oid);
-                }
+        for oid in oids.iter() {
+            if !in_before_odb(before, oid) {
+                new_oids.insert(oid.clone());
             }
         }
     }
@@ -596,5 +618,80 @@ mod tests {
             !added.iter().any(|obj| obj.oid == seed_commit),
             "pre-existing packed commit {seed_commit} must not be reported"
         );
+    }
+
+    #[test]
+    fn odb_snapshot_handles_pack_consolidation_when_old_pack_is_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init_repo(&root);
+        gitio::git(&root, &["repack", "-ad"]).unwrap();
+
+        std::fs::write(root.join("second.txt"), "second pack\n").unwrap();
+        gitio::git(&root, &["add", "second.txt"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "second"]).unwrap();
+        gitio::git(&root, &["repack", "-d"]).unwrap();
+
+        let before = observe_odb(&root).unwrap();
+        assert_eq!(before.packs.len(), 2);
+
+        // Consolidate both packs into a single replacement packfile, unlinking
+        // the prior pack indices.
+        gitio::git(&root, &["repack", "-ad"]).unwrap();
+        let after = observe_odb(&root).unwrap();
+        assert_eq!(after.packs.len(), 1);
+        assert!(
+            before.packs.keys().any(|old| !old.exists()),
+            "consolidation must unlink prior pack index files"
+        );
+        assert!(
+            diff_odb(&root, &before, &after).unwrap().is_empty(),
+            "consolidating existing packfiles must report zero new objects"
+        );
+    }
+
+    #[test]
+    fn odb_snapshot_ignores_loose_copy_of_already_packed_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init_repo(&root);
+
+        let seed_blob = gitio::git(&root, &["rev-parse", "HEAD:seed.txt"]).unwrap();
+        let loose_path = objects_directory(&root)
+            .unwrap()
+            .join(&seed_blob[..2])
+            .join(&seed_blob[2..]);
+        let raw_loose = std::fs::read(&loose_path).unwrap();
+
+        gitio::git(&root, &["repack", "-ad"]).unwrap();
+        assert!(!loose_path.exists());
+
+        let before = observe_odb(&root).unwrap();
+        assert!(!before.loose.contains(&seed_blob));
+
+        std::fs::create_dir_all(loose_path.parent().unwrap()).unwrap();
+        std::fs::write(&loose_path, &raw_loose).unwrap();
+
+        let after = observe_odb(&root).unwrap();
+        assert!(after.loose.contains(&seed_blob));
+        assert!(
+            diff_odb(&root, &before, &after).unwrap().is_empty(),
+            "writing a loose copy of an already-packed object must report zero new objects"
+        );
+    }
+
+    #[test]
+    fn objects_directory_stays_confined_to_resolved_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init_repo(&root);
+
+        let expected = gitio::common_dir(&root).unwrap().join("objects");
+        assert_eq!(objects_directory(&root).unwrap(), expected);
+
+        let linked = dir.path().join("linked");
+        let head = gitio::head(&root).unwrap();
+        gitio::add_worktree_new_branch(&root, &linked, "side", &head).unwrap();
+        assert_eq!(objects_directory(&linked).unwrap(), expected);
     }
 }
