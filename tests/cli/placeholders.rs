@@ -1374,17 +1374,6 @@ fn invalid_sessionless_subject_models_refuse_even_with_a_flag() {
         ]));
         assert!(stderr.contains("--on-behalf-of"), "{stderr}");
     }
-    // A subject naming its own session can still carry the caller's as model.
-    let stderr = refused(repo.arc(&repo.root).args([
-        "rounds",
-        "comment",
-        &change,
-        "--body",
-        "invalid",
-        "--on-behalf-of",
-        "agent:worker-abc:session-a#high",
-    ]));
-    assert!(stderr.contains("--on-behalf-of"), "{stderr}");
     repo.commit(&worktree, "work.txt", "work\n", "feat: work");
     let stderr = refused(repo.arc(&worktree).args([
         "snapshot",

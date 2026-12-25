@@ -63,30 +63,42 @@ fn catchup_git_processes_do_not_grow_with_open_changes() {
     }
 }
 
+/// `count` open changes, each cut from its own target revision, their heads
+/// moved past their patchsets when `later`.
+fn distinct_bases(count: usize, later: bool) -> Repo {
+    let repo = Repo::new();
+    for index in 0..count {
+        let (_, worktree, _) = change_with_patchset(&repo, &format!("open-{index}"));
+        if later {
+            repo.commit(&worktree, "later.txt", "later\n", "feat: later");
+        }
+        let moved = format!("target-{index}.txt");
+        repo.commit(&repo.root, &moved, "moved\n", "feat: move the target");
+    }
+    repo
+}
+
 /// Claim: open changes cut from different target revisions cost `catchup` no
-/// more Git commands than ones cut from the same revision. Rejects counting
-/// and diffing the target's drift once per base.
+/// more Git commands than ones cut from the same revision, and a head past
+/// its patchset adds no diff. Rejects counting and diffing the target's drift
+/// once per base, and diffing each such head on its own.
 #[test]
 fn catchup_git_processes_do_not_grow_with_distinct_bases() {
     let processes = |count: usize| {
-        let repo = Repo::new();
-        for index in 0..count {
-            change_with_patchset(&repo, &format!("open-{index}"));
-            repo.commit(
-                &repo.root,
-                &format!("target-{index}.txt"),
-                "moved\n",
-                &format!("feat: move {index}"),
-            );
-        }
-        let (counts, output) = counted(&repo, &["--json"]);
-        let drifted: serde_json::Value = serde_json::from_str(&output).unwrap();
-        let rows = drifted["disposition"]["changes"].as_array().unwrap();
+        let (counts, output) = counted(&distinct_bases(count, false), &["--json"]);
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let rows = report["disposition"]["changes"].as_array().unwrap();
         assert_eq!(rows.len(), count, "{output}");
         counts["git_processes"].as_u64().unwrap()
     };
     let (two, five) = (processes(2), processes(5));
     assert_eq!(two, five, "{two} for 2 bases, {five} for 5");
+
+    let diffs = |count: usize| {
+        let names = git_processes_by_name(&distinct_bases(count, true), &["--json"]);
+        names.get("diff").copied().unwrap_or(0)
+    };
+    assert_eq!(diffs(2), diffs(5));
 }
 
 /// Every Git process `catchup` with `args` starts, children of the commands

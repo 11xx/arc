@@ -3478,16 +3478,17 @@ fn glob_capture<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
     }
 }
 
-/// What a `status` command prints, refused when Git skipped a directory it
-/// could not open. Git warns about one and exits 0, so its listing alone
-/// would call a worktree clean with work inside that directory.
+/// What a `status` command prints, refused when Git also wrote to its
+/// standard error. Git exits 0 past a directory it cannot open or a file it
+/// cannot examine, so its listing alone would call a worktree clean with work
+/// inside, and its complaint is the only sign.
 fn status_text(cwd: &Path, args: &[&str]) -> Result<String> {
     let mut command = git_command_for(cwd);
     command.args(args).env("LC_ALL", "C").current_dir(cwd);
     let out = command_output(&mut command)
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() || stderr.contains("could not open directory") {
+    if !out.status.success() || !stderr.trim().is_empty() {
         bail!("git {} failed: {}", args.join(" "), stderr.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())

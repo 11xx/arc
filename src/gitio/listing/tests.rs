@@ -216,8 +216,8 @@ fn batched_cleanliness_is_each_status_answer() {
     assert_eq!(worktree_dirt(root, &unreadable), batched);
 }
 
-/// Claim: a worktree holding a directory Git cannot open has no answer, and
-/// the others keep theirs. Rejects reporting work inside that directory as a
+/// Claim: a worktree holding a directory Git cannot open, or one it can list
+/// but not enter, has no answer, and the others keep theirs. Rejects reporting work inside that directory as a
 /// clean worktree, which Git's exit 0 invites.
 #[test]
 fn an_unreadable_directory_leaves_only_its_worktree_unanswered() {
@@ -237,15 +237,23 @@ fn an_unreadable_directory_leaves_only_its_worktree_unanswered() {
     std::fs::create_dir(&private).unwrap();
     std::fs::write(private.join("work.txt"), "work\n").unwrap();
     std::fs::write(worktrees[1].join("new.txt"), "new\n").unwrap();
-    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let batched = worktree_dirt(root, &worktrees);
-    let alone = gitio::worktree_dirt(&worktrees[0]);
-    // A privileged reader opens it regardless.
-    let readable = std::fs::read_dir(&private).is_ok();
-    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(batched[&worktrees[1]], (0, 1));
-    assert_eq!(batched.contains_key(&worktrees[0]), readable);
-    assert_eq!(alone.is_ok(), readable);
+    let answers = |mode| {
+        let set = |mode| std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode));
+        set(mode).unwrap();
+        let batched = worktree_dirt(root, &worktrees);
+        let alone = gitio::worktree_dirt(&worktrees[0]);
+        // A privileged reader is refused nothing.
+        let readable = std::fs::read(private.join("work.txt")).is_ok();
+        set(0o700).unwrap();
+        assert_eq!(batched[&worktrees[1]], (0, 1), "{mode:o}");
+        assert_eq!(batched.contains_key(&worktrees[0]), readable, "{mode:o}");
+        assert_eq!(alone.is_ok(), readable, "{mode:o}");
+    };
+    answers(0o000);
+    git(&worktrees[0], &["add", "private"]).unwrap();
+    git(&worktrees[0], &["commit", "-q", "-m", "track it"]).unwrap();
+    std::fs::write(private.join("work.txt"), "edited\n").unwrap();
+    answers(0o400);
 }
 
 /// Claim: each drift answers what `rev-list --count` answers for its base,
@@ -271,7 +279,10 @@ fn drifts_count_like_git_and_never_hide_an_absorbed_commit() {
     fixture.switch(&["-c", "empty", &first]);
     git(root, &["commit", "-q", "--allow-empty", "-m", "empty"]).unwrap();
     let empty = gitio::head(root).unwrap();
+    fixture.switch(&["-c", "spaced", &first]);
+    let spaced = fixture.commit("foo bar", "same\n");
     fixture.switch(&["master"]);
+    fixture.commit("foobar", "same\n");
     let second = fixture.commit("master.txt", "one\n");
     fixture.switch(&["-c", "apart", &second]);
     let apart = fixture.commit("apart.txt", "apart\n");
@@ -290,6 +301,7 @@ fn drifts_count_like_git_and_never_hide_an_absorbed_commit() {
         (&first, &renamed, true),
         (&first, &reverted, true),
         (&first, &empty, true),
+        (&first, &spaced, true),
         (&second, &apart, false),
     ];
     let pairs: BTreeSet<Pair> = cases

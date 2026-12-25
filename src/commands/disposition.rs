@@ -142,14 +142,20 @@ impl<'a> GitCache<'a> {
             return;
         }
         let mut by_target: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        let mut ranges = BTreeSet::new();
         for state in open {
             if let (Some(target), Some(head), base) = self.endpoints(state) {
+                let snapshotted = state
+                    .latest_patchset()
+                    .is_some_and(|patchset| patchset.head == head);
+                if !snapshotted && !base.is_empty() && base != head {
+                    ranges.insert((base.clone(), head.clone()));
+                }
                 if !base.is_empty() && base != target {
                     by_target.entry(target).or_default().insert((base, head));
                 }
             }
         }
-        let mut ranges = BTreeSet::new();
         for (target, pairs) in by_target {
             for ((base, head), drift) in gitio::listing::drifts(self.cwd, &target, &pairs) {
                 if drift.ahead > 0 && head != base {

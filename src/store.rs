@@ -4915,7 +4915,8 @@ impl Store {
                 if serde_json::from_slice::<StoreConfig>(&bytes)
                     .is_ok_and(|config| config.schema_version < introduced_in) =>
             {
-                Some(crate::replica::StagedRecord::write(&config, &bytes)?)
+                let earlier = crate::replica::StagedRecord::write(&config, &bytes)?;
+                Some(earlier.with_present_permissions()?)
             }
             _ => None,
         };
@@ -8048,6 +8049,9 @@ mod tests {
         };
         let before = serde_json::to_vec_pretty(&config).unwrap();
         fs::write(&path, &before).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let private = fs::metadata(&path).unwrap().permissions();
         let store = test_store(dir.path());
         let format = || {
             serde_json::from_slice::<StoreConfig>(&fs::read(&path).unwrap())
@@ -8066,6 +8070,7 @@ mod tests {
         });
         assert!(refused.is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::metadata(&path).unwrap().permissions(), private);
 
         assert!(store
             .publish_at_format_locked(7, || Err(failure(true)))

@@ -1841,12 +1841,16 @@ impl StagedRecord {
         synced.map_err(|error| publication_failure(true, error))
     }
 
+    /// Give the record the permissions the file at its path has now.
+    pub(crate) fn with_present_permissions(self) -> Result<Self> {
+        let present = fs::metadata(&self.path)?.permissions();
+        fs::set_permissions(&self.temporary, present)?;
+        Ok(self)
+    }
+
     /// Put the record in place of whatever is at its path.
     pub(crate) fn replace(self) -> Result<()> {
         crate::store::forget_shared_reads(Some(&self.path));
-        if let Ok(present) = fs::metadata(&self.path) {
-            fs::set_permissions(&self.temporary, present.permissions())?;
-        }
         fs::rename(&self.temporary, &self.path)
             .with_context(|| format!("cannot replace {}", self.path.display()))?;
         let dir = self

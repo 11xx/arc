@@ -582,8 +582,7 @@ impl Walk {
 /// can, so the output splits into one answer per worktree in the order they
 /// were named. A path that cannot be one configuration value, or a different
 /// number of answers than worktrees, answers none. A run that fails, or that
-/// reports a directory Git could not open, does not say for which worktree,
-/// so then each is asked alone and the ones that cannot be read are left out.
+/// met something Git could not read, does not say for which worktree, so then each is asked alone and the ones that cannot be read are left out.
 fn worktree_dirt(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, Dirt> {
     const KEY: &str = "arc.listing-worktree";
     let worktrees: Vec<&PathBuf> = worktrees
@@ -655,9 +654,10 @@ pub(crate) struct Drift {
     /// `rev-list --count <base>..<target>`.
     pub ahead: usize,
     /// Whether some commit only the head reaches and some commit only the
-    /// target reaches touch one path in common. An absorbed commit touches
-    /// the same paths on both sides, whatever later commits did to them, so
-    /// `git cherry` finds none where this is false.
+    /// target reaches touch one path in common, spelled without its white
+    /// space as a patch-id spells it. An absorbed commit touches the same
+    /// paths on both sides, whatever later commits did to them, so `git
+    /// cherry` finds none where this is false.
     pub shares_a_path: bool,
 }
 
@@ -666,6 +666,31 @@ pub(crate) struct Drift {
 /// commit that cannot be read is left out.
 pub(crate) fn drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> HashMap<Pair, Drift> {
     read_drifts(cwd, target, pairs).unwrap_or_default()
+}
+
+/// The paths of the commits in `only` that are not in `other`.
+fn touched<'a>(
+    paths: &'a HashMap<&'a str, Vec<String>>,
+    only: &HashSet<&'a str>,
+    other: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
+    only.difference(other)
+        .filter_map(|commit| paths.get(commit))
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
+/// A listed path without its white space, printed or escaped in quotes.
+fn without_white_space(path: &str) -> String {
+    let mut path: String = path.split_whitespace().collect();
+    if path.starts_with('"') {
+        for escape in ["\\t", "\\n", "\\v", "\\f", "\\r"] {
+            path = path.replace(escape, "");
+        }
+        path = path.trim_matches('"').to_string();
+    }
+    path
 }
 
 fn read_drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> Option<HashMap<Pair, Drift>> {
@@ -717,28 +742,23 @@ fn read_drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> Option<HashM
     let listed = git_piped(cwd, &args, single.as_bytes()).ok()?;
     let listed = String::from_utf8_lossy(&listed);
     // A commit that changes nothing is not listed, and matches another such.
-    let mut paths: HashMap<&str, Vec<&str>> =
-        single.lines().map(|commit| (commit, vec![""])).collect();
+    let mut paths: HashMap<&str, Vec<String>> = single
+        .lines()
+        .map(|commit| (commit, vec![String::new()]))
+        .collect();
     let mut commit = None;
     for line in listed.lines().filter(|line| !line.is_empty()) {
         if let Some(id) = line.strip_prefix('\u{1}') {
             paths.insert(id, Vec::new());
             commit = Some(id);
         } else {
-            paths.get_mut(commit?)?.push(line);
+            paths.get_mut(commit?)?.push(without_white_space(line));
         }
     }
     let reached = |tip: &str| -> HashSet<&str> {
         let tip = walk.parents.get_key_value(tip).map(|(tip, _)| tip.as_str());
         tip.map(|tip| walk.reached(tip).into_iter().collect())
             .unwrap_or_default()
-    };
-    let touched = |only: &HashSet<&str>, other: &HashSet<&str>| -> HashSet<&str> {
-        only.difference(other)
-            .filter_map(|commit| paths.get(commit))
-            .flatten()
-            .copied()
-            .collect()
     };
     let on_target = reached(target);
     Some(
@@ -748,8 +768,8 @@ fn read_drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> Option<HashM
                 let on_head = reached(head);
                 let drift = Drift {
                     ahead: on_target.difference(&reached(base)).count(),
-                    shares_a_path: !touched(&on_head, &on_target)
-                        .is_disjoint(&touched(&on_target, &on_head)),
+                    shares_a_path: !touched(&paths, &on_head, &on_target)
+                        .is_disjoint(&touched(&paths, &on_target, &on_head)),
                 };
                 (asked.clone(), drift)
             })
