@@ -182,7 +182,6 @@ pub(crate) const SHARED_READ_COMMANDS: &[&str] = &[
     "workspace gates",
     "run cost show",
     "run cost evidence",
-    "run cost note",
     "workspace inbox",
     "workspace inventory",
     "workspace backlog",
@@ -220,7 +219,6 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "gates measure",
     "gates paths",
     "gates over",
-    "gates init",
     "workspace gates",
     "diff",
     "chain",
@@ -248,7 +246,6 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "run cost",
     "run cost show",
     "run cost evidence",
-    "run cost note",
     "policy show",
     "rounds",
     "rounds ladder",
@@ -584,17 +581,14 @@ impl Ctx {
     /// which records no identity; a read is never refused.
     pub(crate) fn ensure_fresh_identity(&self) -> Result<()> {
         use crate::coordinate::{actor_defect, is_placeholder, model_defect};
-        if let Some(model) = self
-            .on_behalf_of
-            .as_deref()
-            .and_then(ModelSubject::parse)
-            .and_then(|subject| subject.model)
-        {
-            if let Some(defect) = model_defect(model, self.session.as_deref()) {
-                bail!(
-                    "--on-behalf-of/ARC_ON_BEHALF_OF declares model {model:?}: {}",
-                    defect.reason()
-                );
+        if let Some(subject) = self.on_behalf_of.as_deref().and_then(ModelSubject::parse) {
+            if let Some(model) = subject.model {
+                if let Some(defect) = model_defect(model, subject.session) {
+                    bail!(
+                        "--on-behalf-of/ARC_ON_BEHALF_OF declares model {model:?}: {}",
+                        defect.reason()
+                    );
+                }
             }
         }
         if let Some(model) = self.model.as_deref() {
@@ -2060,5 +2054,38 @@ mod tests {
             "all blockers integrated, ready to work"
         );
         assert_eq!(alternatives[1].reason, "no blockers, independent work");
+    }
+
+    #[test]
+    fn ensure_fresh_identity_checks_on_behalf_of_against_subject_session() {
+        let base_ctx = |session: Option<&str>, on_behalf_of: Option<&str>| Ctx {
+            cwd: PathBuf::from("."),
+            reads_only: false,
+            actor: "Lead".into(),
+            actor_source: ActorSource::Flag,
+            operator: None,
+            fallback_announced: std::sync::atomic::AtomicBool::new(false),
+            harness: Some("pi".into()),
+            session: session.map(str::to_string),
+            session_link: None,
+            model: None,
+            model_source: None,
+            invoker_attribution: Default::default(),
+            subagent_diagnostic: Default::default(),
+            subagent_warning_announced: Default::default(),
+            model_attribution: Default::default(),
+            model_unavailable_announced: Default::default(),
+            on_behalf_of: on_behalf_of.map(str::to_string),
+            for_partner_repo: false,
+            ignored_cross_repo_lands_with: BTreeSet::new(),
+        };
+
+        // Subject model matching subject session must be rejected even when recorder session differs.
+        let same_as_subject = base_ctx(Some("recorder-sess"), Some("pi:subj-sess:subj-sess"));
+        assert!(same_as_subject.ensure_fresh_identity().is_err());
+
+        // Subject model matching recorder session must stay allowed when subject session differs.
+        let matches_recorder_only = base_ctx(Some("opus"), Some("claude:subj-sess:opus"));
+        assert!(matches_recorder_only.ensure_fresh_identity().is_ok());
     }
 }

@@ -2206,7 +2206,7 @@ enum Cmd {
         /// a reviewer outside their competence. arc never infers this; naming
         /// which reviewers are proven would be a routing opinion it does not
         /// hold
-        #[arg(long, value_name = "REASON")]
+        #[arg(long, value_name = "REASON", requires = "verdict")]
         provisional: Option<String>,
         /// Record every verdict item of an `arc-review-receipt/1` file from
         /// `arc receipt template --verdict`, each on its own change, for the
@@ -6603,110 +6603,300 @@ fn role_refusal(
     command: &Cmd,
     batch: &[commands::review::Resolution],
 ) -> Option<(&'static str, &'static str)> {
-    // Brief reads are open to every role, while writes are lead-only; the
-    // handler must inspect --body-file, so Brief cannot live in this deny-list.
-    if role != ExecutionRole::Lead {
-        if matches!(
-            command,
-            Cmd::Run {
-                cmd: Some(RunCmd::Correction(_))
-            }
-        ) {
-            return Some(("run correction", "lead"));
-        }
-        if matches!(
-            command,
-            Cmd::Rounds {
-                cmd: Some(RoundsCmd::Guard(_))
-            }
-        ) {
-            return Some(("rounds guard", "lead"));
-        }
-        if matches!(
-            command,
-            Cmd::Rounds {
-                cmd: Some(RoundsCmd::Limit { .. })
-            }
-        ) {
-            return Some(("rounds limit", "lead"));
-        }
-        if matches!(
-            command,
-            Cmd::Begin {
-                review_rounds: Some(_),
-                ..
-            }
-        ) {
-            return Some(("begin --review-rounds", "lead"));
-        }
-        if matches!(
-            command,
-            Cmd::Begin {
-                final_round_max_lines: Some(_),
-                ..
-            }
-        ) {
-            return Some(("begin --final-round-max-lines", "lead"));
-        }
+    if role == ExecutionRole::Lead {
+        return None;
     }
-    match role {
-        ExecutionRole::Lead => None,
-        ExecutionRole::Reviewer => match command {
-            Cmd::Resolve { status, .. }
-                if *status == Some(DispositionStatus::Deferred)
-                    || batch
-                        .iter()
-                        .any(|item| item.status == DispositionStatus::Deferred) =>
+    let is_implementer = role == ExecutionRole::Implementer;
+    // Brief and changelog reads are open to every role, while writes check the
+    // role in their handlers once flags are inspected.
+    match command {
+        Cmd::Guide { .. }
+        | Cmd::Trailers { .. }
+        | Cmd::List { .. }
+        | Cmd::Show { .. }
+        | Cmd::Explain { .. }
+        | Cmd::Log { .. }
+        | Cmd::Stats { .. }
+        | Cmd::Diff { .. }
+        | Cmd::Findings { .. }
+        | Cmd::Brief { .. }
+        | Cmd::Changelog { .. }
+        | Cmd::Roles { .. }
+        | Cmd::Message { .. }
+        | Cmd::Chain { .. }
+        | Cmd::Take { .. }
+        | Cmd::Metadata { .. }
+        | Cmd::Iterating { .. }
+        | Cmd::Status { .. }
+        | Cmd::IsBlocked { .. }
+        | Cmd::Events { .. }
+        | Cmd::Watch { .. }
+        | Cmd::Check { .. }
+        | Cmd::Claim { .. }
+        | Cmd::Stage { .. }
+        | Cmd::Snapshot { .. }
+        | Cmd::Keep { .. }
+        | Cmd::Verify { .. }
+        | Cmd::Done { .. }
+        | Cmd::Rebase { .. }
+        | Cmd::Env
+        | Cmd::Completions { .. }
+        | Cmd::Mangen { .. }
+        | Cmd::Config { .. }
+        | Cmd::Doctor { .. }
+        | Cmd::Restack { .. }
+        | Cmd::HookRun { .. }
+        | Cmd::Catchup { .. }
+        | Cmd::Fr { .. }
+        | Cmd::Feedback(_)
+        | Cmd::Progress(_)
+        | Cmd::Coordinate(_)
+        | Cmd::Milestone(_)
+        | Cmd::Journal { .. } => None,
+        Cmd::Receipt { cmd } => match cmd {
+            None | Some(ReceiptCmd::Template { .. }) => None,
+        },
+        Cmd::Ledger { cmd } => match cmd {
+            None | Some(LedgerCmd::Status { .. }) => None,
+        },
+        Cmd::Instructions { cmd } => match cmd {
+            None | Some(InstructionsCmd::Git { .. }) => None,
+        },
+        Cmd::Slots { command } => match command {
+            None
+            | Some(
+                SlotsCmd::Status { .. }
+                | SlotsCmd::Release { .. }
+                | SlotsCmd::Warm { .. }
+                | SlotsCmd::Recover { .. },
+            ) => None,
+        },
+        Cmd::Fork { command } => match command {
+            None
+            | Some(
+                ForkCmd::Begin { .. }
+                | ForkCmd::Adopt { .. }
+                | ForkCmd::Retire { .. }
+                | ForkCmd::List { .. }
+                | ForkCmd::Thread { .. },
+            ) => None,
+        },
+        Cmd::Context { cmd } => match cmd {
+            None
+            | Some(
+                ContextCmd::Read { .. } | ContextCmd::Declare { .. } | ContextCmd::Capture { .. },
+            ) => None,
+        },
+        Cmd::Forge { cmd } => match cmd {
+            None
+            | Some(
+                ForgeCmd::Show { .. }
+                | ForgeCmd::Observe { .. }
+                | ForgeCmd::Ingest(_)
+                | ForgeCmd::Declare { .. }
+                | ForgeCmd::Link { .. }
+                | ForgeCmd::Checks { .. }
+                | ForgeCmd::PrState { .. },
+            ) => None,
+        },
+        Cmd::Begin {
+            review_rounds,
+            final_round_max_lines,
+            ..
+        } => {
+            if review_rounds.is_some() {
+                Some(("begin --review-rounds", "lead"))
+            } else if final_round_max_lines.is_some() {
+                Some(("begin --final-round-max-lines", "lead"))
+            } else {
+                None
+            }
+        }
+        Cmd::Land { .. } => Some(("land", "lead")),
+        Cmd::Debt { .. } => Some(("debt", "lead")),
+        Cmd::Close { .. } => Some(("close", "lead")),
+        Cmd::Publication { .. } => Some(("publication", "lead")),
+        Cmd::Audit { .. } => is_implementer.then_some(("audit", "reviewer or lead")),
+        Cmd::Hold { release, .. } => is_implementer.then_some((
+            if *release { "hold --release" } else { "hold" },
+            "reviewer or lead",
+        )),
+        Cmd::Review {
+            verdict,
+            start,
+            receipt,
+            ..
+        } => {
+            if !is_implementer {
+                None
+            } else if verdict.is_some() {
+                Some(("review", "reviewer or lead"))
+            } else if *start {
+                Some(("review start", "reviewer or lead"))
+            } else if receipt.is_some() {
+                Some(("review --receipt", "reviewer or lead"))
+            } else {
+                None
+            }
+        }
+        Cmd::Resolve { status, .. } => {
+            if is_implementer {
+                Some(("resolve", "reviewer or lead"))
+            } else if *status == Some(DispositionStatus::Deferred)
+                || batch
+                    .iter()
+                    .any(|item| item.status == DispositionStatus::Deferred)
             {
                 Some(("resolve --status deferred", "lead"))
+            } else {
+                None
             }
-            Cmd::Replica {
-                cmd: Some(ReplicaCmd::Accept(_)),
-            } => Some(("accept", "lead")),
-            Cmd::Land { .. } => Some(("land", "lead")),
-            Cmd::Replica {
-                cmd: Some(ReplicaCmd::Provisional { .. }),
-            } => Some(("replica provisional resolve", "lead")),
-            Cmd::Debt { .. } => Some(("debt", "lead")),
-            Cmd::Close { .. } => Some(("close", "lead")),
-            Cmd::Gates {
-                cmd: Some(GatesCmd::Suspend { .. }),
-                ..
-            } => Some(("gates suspend", "lead")),
-            _ => None,
+        }
+        Cmd::Policy { cmd } => match cmd {
+            None | Some(PolicyCmd::Show | PolicyCmd::Path) => None,
+            Some(PolicyCmd::Write { .. }) => Some(("policy write", "lead")),
         },
-        ExecutionRole::Implementer => match command {
-            Cmd::Review {
-                verdict: Some(_), ..
-            } => Some(("review", "reviewer or lead")),
-            Cmd::Review { start: true, .. } => Some(("review start", "reviewer or lead")),
-            Cmd::Review {
-                receipt: Some(_), ..
-            } => Some(("review --receipt", "reviewer or lead")),
-            Cmd::Rounds {
-                cmd:
-                    Some(RoundsCmd::External {
-                        cmd: Some(ExternalCmd::Verdict { .. }),
-                    }),
-            } => Some(("rounds external verdict", "reviewer or lead")),
-            Cmd::Resolve { .. } => Some(("resolve", "reviewer or lead")),
-            Cmd::Hold { release: false, .. } => Some(("hold", "reviewer or lead")),
-            Cmd::Hold { release: true, .. } => Some(("hold --release", "reviewer or lead")),
-            Cmd::Audit { .. } => Some(("audit", "reviewer or lead")),
-            Cmd::Debt { .. } => Some(("debt", "lead")),
-            Cmd::Close { .. } => Some(("close", "lead")),
-            Cmd::Replica {
-                cmd: Some(ReplicaCmd::Accept(_)),
-            } => Some(("accept", "lead")),
-            Cmd::Land { .. } => Some(("land", "lead")),
-            Cmd::Replica {
-                cmd: Some(ReplicaCmd::Provisional { .. }),
-            } => Some(("replica provisional resolve", "lead")),
-            Cmd::Gates {
-                cmd: Some(GatesCmd::Suspend { .. }),
-                ..
-            } => Some(("gates suspend", "lead")),
-            _ => None,
+        Cmd::Gates { cmd, .. } => match cmd {
+            None
+            | Some(
+                GatesCmd::Compare { .. }
+                | GatesCmd::Paths { .. }
+                | GatesCmd::Over { .. }
+                | GatesCmd::Measure { .. }
+                | GatesCmd::Pair { .. },
+            ) => None,
+            Some(GatesCmd::Admission { action, .. }) => match action {
+                None => None,
+                Some(AdmissionCmd::Cancel { .. }) => Some(("gates admission cancel", "lead")),
+            },
+            Some(GatesCmd::Raise { .. }) => Some(("gates raise", "lead")),
+            Some(GatesCmd::Init { .. }) => Some(("gates init", "lead")),
+            Some(GatesCmd::Suspend { .. }) => Some(("gates suspend", "lead")),
+            Some(GatesCmd::Resume) => None,
+        },
+        Cmd::Rounds { cmd } => match cmd {
+            None => None,
+            Some(RoundsCmd::Limit { .. }) => Some(("rounds limit", "lead")),
+            Some(RoundsCmd::Guard(_)) => Some(("rounds guard", "lead")),
+            Some(RoundsCmd::Ladder { cmd }) => match cmd {
+                None | Some(ReviewLadderCmd::Show { .. }) => None,
+                Some(ReviewLadderCmd::Import { .. }) => Some(("rounds ladder import", "lead")),
+            },
+            Some(RoundsCmd::External { cmd: None }) => None,
+            Some(RoundsCmd::External {
+                cmd: Some(ExternalCmd::Verdict { .. }),
+            }) => is_implementer.then_some(("rounds external verdict", "reviewer or lead")),
+            Some(RoundsCmd::Finding { .. }) => {
+                is_implementer.then_some(("rounds finding", "reviewer or lead"))
+            }
+            Some(RoundsCmd::Comment { .. }) => {
+                is_implementer.then_some(("rounds comment", "reviewer or lead"))
+            }
+            Some(RoundsCmd::Reply { .. }) => {
+                is_implementer.then_some(("rounds reply", "reviewer or lead"))
+            }
+            Some(RoundsCmd::Pass { cmd }) => match cmd {
+                None | Some(PassCmd::List { .. }) => None,
+                Some(PassCmd::Open { .. }) => {
+                    is_implementer.then_some(("rounds pass open", "reviewer or lead"))
+                }
+                Some(PassCmd::Complete { .. }) => {
+                    is_implementer.then_some(("rounds pass complete", "reviewer or lead"))
+                }
+                Some(PassCmd::Abandon { .. }) => {
+                    is_implementer.then_some(("rounds pass abandon", "reviewer or lead"))
+                }
+            },
+        },
+        Cmd::History { cmd } => match cmd {
+            None | Some(HistoryCmd::Resolve { .. }) => None,
+            Some(HistoryCmd::Withdraw { .. }) => Some(("history withdraw", "lead")),
+            Some(HistoryCmd::Rewrite { cmd, .. }) => match cmd {
+                None => Some(("history rewrite", "lead")),
+                Some(RewriteCmd::Sign { .. }) => Some(("history rewrite sign", "lead")),
+                Some(RewriteCmd::Trailers { .. }) => Some(("history rewrite trailers", "lead")),
+            },
+        },
+        Cmd::Candidate { cmd } => match cmd {
+            None
+            | Some(
+                CandidateCmd::Show { .. }
+                | CandidateCmd::List { .. }
+                | CandidateCmd::Register { .. }
+                | CandidateCmd::Verify { .. },
+            ) => None,
+            Some(CandidateCmd::Judge { .. }) => Some(("candidate judge", "lead")),
+            Some(CandidateCmd::Retire { .. }) => Some(("candidate retire", "lead")),
+            Some(CandidateCmd::Select { .. }) => Some(("candidate select", "lead")),
+            Some(CandidateCmd::Promote { .. }) => Some(("candidate promote", "lead")),
+        },
+        Cmd::Replica { cmd } => match cmd {
+            None
+            | Some(ReplicaCmd::Id { .. } | ReplicaCmd::Export { .. } | ReplicaCmd::Status { .. }) => {
+                None
+            }
+            Some(ReplicaCmd::Init { .. }) => Some(("replica init", "lead")),
+            Some(ReplicaCmd::Pair { .. }) => Some(("replica pair", "lead")),
+            Some(ReplicaCmd::Import { .. }) => Some(("replica import", "lead")),
+            Some(ReplicaCmd::Accept(_)) => Some(("accept", "lead")),
+            Some(ReplicaCmd::Provisional { cmd }) => match cmd {
+                ReplicaProvisionalCmd::Resolve { .. } => {
+                    Some(("replica provisional resolve", "lead"))
+                }
+            },
+            Some(ReplicaCmd::Bundle { cmd }) => match cmd {
+                None | Some(ReplicaBundleCmd::Export(_) | ReplicaBundleCmd::Import(_)) => None,
+            },
+            Some(ReplicaCmd::Authority { cmd }) => match cmd {
+                ReplicaAuthorityCmd::Offer { .. } => Some(("replica authority offer", "lead")),
+                ReplicaAuthorityCmd::Reclaim { .. } => Some(("replica authority reclaim", "lead")),
+                ReplicaAuthorityCmd::ConfirmReturn => {
+                    Some(("replica authority confirm-return", "lead"))
+                }
+            },
+        },
+        Cmd::Run { cmd } => match cmd {
+            None | Some(RunCmd::List { .. } | RunCmd::Dispatch { .. }) => None,
+            Some(RunCmd::Correction(_)) => Some(("run correction", "lead")),
+            Some(RunCmd::Bind { .. }) => Some(("run bind", "lead")),
+            Some(RunCmd::End { .. }) => Some(("run end", "lead")),
+            Some(RunCmd::Cost { cmd }) => match cmd {
+                None | Some(CostCmd::Show { .. } | CostCmd::Evidence { .. }) => None,
+                Some(CostCmd::Retain { .. }) => Some(("run cost retain", "lead")),
+                Some(CostCmd::Note { .. }) => Some(("run cost note", "lead")),
+            },
+        },
+        Cmd::Checkpoint { cmd } => match cmd {
+            None | Some(CheckpointCmd::Show { .. } | CheckpointCmd::List { .. }) => None,
+            Some(CheckpointCmd::Record { .. }) => Some(("checkpoint record", "lead")),
+        },
+        Cmd::Hooks { cmd } => match cmd {
+            None | Some(HooksCmd::Status) => None,
+            Some(HooksCmd::Install { .. }) => Some(("hooks install", "lead")),
+            Some(HooksCmd::Uninstall) => Some(("hooks uninstall", "lead")),
+        },
+        Cmd::Sandbox { cmd } => match cmd {
+            None | Some(SandboxCmd::Diff { .. }) => None,
+            Some(SandboxCmd::Clone { .. }) => Some(("sandbox clone", "lead")),
+            Some(SandboxCmd::Discard { .. }) => Some(("sandbox discard", "lead")),
+        },
+        Cmd::Workspace { cmd } => match cmd {
+            None
+            | Some(
+                WorkspaceCmd::Gates { .. }
+                | WorkspaceCmd::List { .. }
+                | WorkspaceCmd::Inbox { .. }
+                | WorkspaceCmd::Pins { .. }
+                | WorkspaceCmd::Progress { .. }
+                | WorkspaceCmd::Milestones { .. }
+                | WorkspaceCmd::Inventory { .. }
+                | WorkspaceCmd::Backlog { .. }
+                | WorkspaceCmd::Reconcile { .. }
+                | WorkspaceCmd::Report { .. }
+                | WorkspaceCmd::Watch { .. },
+            ) => None,
+            Some(WorkspaceCmd::Retire { .. }) => Some(("workspace retire", "lead")),
+            Some(WorkspaceCmd::Restore { .. }) => Some(("workspace restore", "lead")),
         },
     }
 }
@@ -7287,9 +7477,12 @@ fn format_usage_error(
     let (path, subcmd) = resolve_invoked_subcommand(&built, args);
     match kind {
         ErrorKind::InvalidSubcommand => {
-            let typed_top = args.first().map(String::as_str);
+            let invalid = match error.get(ContextKind::InvalidSubcommand) {
+                Some(ContextValue::String(name)) => name.as_str(),
+                _ => return None,
+            };
             if path.len() == 1 {
-                if let Some(redirect) = nested_subcommand_path(typed_top) {
+                if let Some(redirect) = nested_subcommand_path(Some(invalid)) {
                     let mut target = &built;
                     for segment in redirect.split_whitespace() {
                         if let Some(child) = target.find_subcommand(segment) {
@@ -7298,15 +7491,10 @@ fn format_usage_error(
                     }
                     let usage = canonical_usage_line(target);
                     return Some(format!(
-                        "error: unrecognized subcommand '{}'\n\n  tip: it lives under another command: 'arc {redirect}'\n\n{usage}\n\nRun `arc {redirect} --help` or `arc guide`.\n",
-                        typed_top.unwrap_or("")
+                        "error: unrecognized subcommand '{invalid}'\n\n  tip: it lives under another command: 'arc {redirect}'\n\n{usage}\n\nRun `arc {redirect} --help` or `arc guide`.\n"
                     ));
                 }
             }
-            let invalid = match error.get(ContextKind::InvalidSubcommand) {
-                Some(ContextValue::String(name)) => name.as_str(),
-                _ => return None,
-            };
             let candidates = subcmd
                 .get_subcommands()
                 .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
@@ -8475,28 +8663,22 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 use clap::{Args as _, FromArgMatches as _};
                 let mut argv = vec!["debt-list".to_string()];
                 for rank in &importance {
-                    argv.push("--importance".to_string());
-                    argv.push(rank.as_str().to_string());
+                    argv.push(format!("--importance={}", rank.as_str()));
                 }
                 if let Some(rank) = min_importance {
-                    argv.push("--min-importance".to_string());
-                    argv.push(rank.as_str().to_string());
+                    argv.push(format!("--min-importance={}", rank.as_str()));
                 }
                 for item in &kind {
-                    argv.push("--kind".to_string());
-                    argv.push(item.as_str().to_string());
+                    argv.push(format!("--kind={}", item.as_str()));
                 }
                 for id in &production_session {
-                    argv.push("--production-session".to_string());
-                    argv.push(id.clone());
+                    argv.push(format!("--production-session={id}"));
                 }
                 for model in &author {
-                    argv.push("--author".to_string());
-                    argv.push(model.clone());
+                    argv.push(format!("--author={model}"));
                 }
                 if let Some(ts) = since {
-                    argv.push("--since".to_string());
-                    argv.push(ts.to_rfc3339());
+                    argv.push(format!("--since={}", ts.to_rfc3339()));
                 }
                 if want_json {
                     argv.push("--json".to_string());
@@ -9379,6 +9561,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     || !cause.is_empty()
                     || !forge_source.is_empty()
                     || findings_json.is_some()
+                    || provisional.is_some()
                 {
                     anyhow::bail!("--verdict is required for the review write path");
                 }

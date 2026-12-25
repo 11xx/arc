@@ -26,6 +26,7 @@ fn every_leaf_command_has_an_io_classification() {
         "publication",
         "gates pair",
         "gates raise",
+        "gates init",
         "gates suspend",
         "gates admission cancel",
         "gates resume",
@@ -68,6 +69,7 @@ fn every_leaf_command_has_an_io_classification() {
         "run correction",
         "run end",
         "run cost retain",
+        "run cost note",
         "policy write",
         "rounds limit",
         "rounds ladder import",
@@ -663,6 +665,234 @@ fn global_json_selectors_refuse_streaming_and_unflagged_writes() {
             assert_eq!(
                 selector_refusal(&status.cmd, None, status.fields.as_deref(), true, false),
                 None
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn gates_init_and_run_cost_note_are_not_read_only() {
+    assert!(!commands::READ_ONLY_COMMANDS.contains(&"gates init"));
+    assert!(!commands::READ_ONLY_COMMANDS.contains(&"run cost note"));
+    assert!(!commands::SHARED_READ_COMMANDS.contains(&"run cost note"));
+}
+
+#[test]
+fn role_refusal_blocks_lead_and_reviewer_only_mutations() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let root = cli_command();
+            let parse = |argv: &[&str]| {
+                let mut full = vec!["arc"];
+                full.extend_from_slice(argv);
+                let matches = root
+                    .clone()
+                    .try_get_matches_from(full)
+                    .unwrap_or_else(|err| panic!("failed to parse {argv:?}: {err}"));
+                Cli::from_arg_matches(&matches).unwrap().cmd.unwrap()
+            };
+
+            let lead_only: &[(&[&str], &str)] = &[
+                (
+                    &["policy", "write", "--body-file", "p.toml"],
+                    "policy write",
+                ),
+                (&["gates", "init"], "gates init"),
+                (&["gates", "raise", "unit", "--reason", "r"], "gates raise"),
+                (
+                    &["gates", "suspend", "--for", "1h", "--reason", "r"],
+                    "gates suspend",
+                ),
+                (
+                    &["rounds", "ladder", "import", "ladder.json"],
+                    "rounds ladder import",
+                ),
+                (
+                    &["history", "withdraw", "ev", "--reason", "r"],
+                    "history withdraw",
+                ),
+                (
+                    &["history", "rewrite", "--map", "m.json", "--reason", "r"],
+                    "history rewrite",
+                ),
+                (
+                    &[
+                        "candidate",
+                        "select",
+                        "--chosen",
+                        "cand",
+                        "--into",
+                        "master",
+                        "--target",
+                        "master",
+                        "--evaluation",
+                        "ev",
+                        "--rationale",
+                        "r",
+                    ],
+                    "candidate select",
+                ),
+                (&["candidate", "promote", "sel"], "candidate promote"),
+                (
+                    &["candidate", "judge", "cand", "--rejected", "--reason", "r"],
+                    "candidate judge",
+                ),
+                (&["candidate", "retire", "cand"], "candidate retire"),
+                (&["replica", "init", "node"], "replica init"),
+                (
+                    &[
+                        "run",
+                        "bind",
+                        "ev",
+                        "--executor-harness",
+                        "pi",
+                        "--executor-session",
+                        "sess",
+                    ],
+                    "run bind",
+                ),
+                (&["run", "end", "ev", "--outcome", "completed"], "run end"),
+                (&["checkpoint", "record", "cp"], "checkpoint record"),
+                (&["hooks", "install"], "hooks install"),
+                (&["hooks", "uninstall"], "hooks uninstall"),
+                (
+                    &["workspace", "retire", "proj", "--reason", "gone"],
+                    "workspace retire",
+                ),
+                (
+                    &["workspace", "restore", "proj", "--reason", "back"],
+                    "workspace restore",
+                ),
+            ];
+            for (argv, name) in lead_only {
+                let cmd = parse(argv);
+                assert_eq!(
+                    role_refusal(ExecutionRole::Implementer, &cmd, &[]),
+                    Some((*name, "lead")),
+                    "implementer must be refused on {argv:?}"
+                );
+                assert_eq!(
+                    role_refusal(ExecutionRole::Reviewer, &cmd, &[]),
+                    Some((*name, "lead")),
+                    "reviewer must be refused on {argv:?}"
+                );
+                assert_eq!(
+                    role_refusal(ExecutionRole::Lead, &cmd, &[]),
+                    None,
+                    "lead must be allowed on {argv:?}"
+                );
+            }
+
+            let reviewer_or_lead: &[(&[&str], &str)] = &[
+                (
+                    &["rounds", "finding", "chg", "--summary", "s"],
+                    "rounds finding",
+                ),
+                (
+                    &["rounds", "comment", "chg", "--body", "b"],
+                    "rounds comment",
+                ),
+                (
+                    &["rounds", "reply", "chg", "ev", "--body", "b"],
+                    "rounds reply",
+                ),
+                (
+                    &["rounds", "pass", "open", "--member", "m"],
+                    "rounds pass open",
+                ),
+                (&["rounds", "pass", "complete", "p"], "rounds pass complete"),
+                (
+                    &["rounds", "pass", "abandon", "p", "--reason", "r"],
+                    "rounds pass abandon",
+                ),
+            ];
+            for (argv, name) in reviewer_or_lead {
+                let cmd = parse(argv);
+                assert_eq!(
+                    role_refusal(ExecutionRole::Implementer, &cmd, &[]),
+                    Some((*name, "reviewer or lead")),
+                    "implementer must be refused on {argv:?}"
+                );
+                assert_eq!(
+                    role_refusal(ExecutionRole::Reviewer, &cmd, &[]),
+                    None,
+                    "reviewer must be allowed on {argv:?}"
+                );
+                assert_eq!(
+                    role_refusal(ExecutionRole::Lead, &cmd, &[]),
+                    None,
+                    "lead must be allowed on {argv:?}"
+                );
+            }
+
+            for allowed in [
+                &["policy", "show"][..],
+                &["policy", "path"][..],
+                &["rounds", "pass", "list"][..],
+                &["rounds", "external"][..],
+                &["review", "chg"][..],
+                &["list", "--debt"][..],
+            ] {
+                let cmd = parse(allowed);
+                for role in [
+                    ExecutionRole::Implementer,
+                    ExecutionRole::Reviewer,
+                    ExecutionRole::Lead,
+                ] {
+                    assert_eq!(
+                        role_refusal(role, &cmd, &[]),
+                        None,
+                        "{role:?} must be allowed on {allowed:?}"
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn review_provisional_requires_verdict() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let root = cli_command();
+            let err = root
+                .clone()
+                .try_get_matches_from(["arc", "review", "chg", "--provisional", "unproven"])
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn usage_error_redirects_nested_subcommand_after_global_flags() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let root = cli_command();
+            let args = vec![
+                "--actor".to_string(),
+                "alice".to_string(),
+                "dir".to_string(),
+            ];
+            let mut full = vec!["arc".to_string()];
+            full.extend(args.iter().cloned());
+            let err = root.clone().try_get_matches_from(full).unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            let rendered = format_usage_error(&err, &args, &root)
+                .expect("expected rewritten redirect for nested subcommand after global flags");
+            assert!(
+                rendered.contains("unrecognized subcommand 'dir'")
+                    && rendered.contains("it lives under another command: 'arc journal dir'"),
+                "{rendered}"
             );
         })
         .unwrap()

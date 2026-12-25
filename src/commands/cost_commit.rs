@@ -1528,6 +1528,7 @@ fn note_changes<'a>(
 /// every noted commit whose text a newer read changes.
 pub fn note_cost(ctx: &Ctx, target: Option<&str>, all: bool) -> Result<()> {
     let store = ctx.store()?;
+    crate::store::share_reads();
     let changes = Changes::read(ctx)?;
     let mut targets: BTreeMap<String, NoteTarget> = BTreeMap::new();
     let mut jobs: BTreeMap<String, NoteJob> = BTreeMap::new();

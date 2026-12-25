@@ -227,12 +227,24 @@ pub(crate) enum ClassificationProblem {
     Conflict,
 }
 
+fn under_source_root(root: &str, path: &[u8]) -> bool {
+    let root = root.as_bytes();
+    if root.is_empty() {
+        return false;
+    }
+    if root.ends_with(b"/") {
+        path.starts_with(root)
+    } else {
+        path == root || (path.starts_with(root) && path.get(root.len()) == Some(&b'/'))
+    }
+}
+
 impl Danger {
     pub(crate) fn classification_problem(&self, path: &[u8]) -> Option<ClassificationProblem> {
         if !self
             .source_roots
             .iter()
-            .any(|root| path.starts_with(root.as_bytes()))
+            .any(|root| under_source_root(root, path))
         {
             return None;
         }
@@ -294,34 +306,97 @@ pub(crate) fn glob_match_bytes(pattern: &str, path: &[u8]) -> bool {
 }
 
 fn matches_from(pattern: &[u8], path: &[u8]) -> bool {
-    match pattern.first() {
-        None => path.is_empty(),
-        Some(b'*') if pattern.get(1) == Some(&b'*') => {
-            let rest = &pattern[2..];
-            // `**/` also matches zero directories, so `src/**/*.rs` covers
-            // `src/mod.rs`. Without this a pattern silently misses direct
-            // children, and a miss here lowers a gate rather than raising it.
-            if let Some(after) = rest.strip_prefix(b"/") {
-                if matches_from(after, path) {
-                    return true;
+    enum Token {
+        Literal(u8),
+        Star,
+        DoubleStar,
+        DoubleStarSlash,
+    }
+
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut index = 0;
+    while index < pattern.len() {
+        if pattern[index] == b'*' && pattern.get(index + 1) == Some(&b'*') {
+            if pattern.get(index + 2) == Some(&b'/') {
+                // `**/` also matches zero directories, so `src/**/*.rs` covers
+                // `src/mod.rs`. Without this a pattern silently misses direct
+                // children, and a miss here lowers a gate rather than raising it.
+                tokens.push(Token::DoubleStarSlash);
+                index += 3;
+            } else {
+                tokens.push(Token::DoubleStar);
+                index += 2;
+            }
+        } else if pattern[index] == b'*' {
+            tokens.push(Token::Star);
+            index += 1;
+        } else {
+            tokens.push(Token::Literal(pattern[index]));
+            index += 1;
+        }
+    }
+
+    let n = path.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for token in tokens {
+        next.fill(false);
+        match token {
+            Token::Literal(byte) => {
+                for (j, &p) in path.iter().enumerate() {
+                    if dp[j] && p == byte {
+                        next[j + 1] = true;
+                    }
                 }
             }
-            // `**` otherwise consumes any run, separators included.
-            (0..=path.len()).any(|split| matches_from(rest, &path[split..]))
+            Token::Star => {
+                let mut active = false;
+                for (j, (&matched, out)) in dp.iter().zip(next.iter_mut()).enumerate() {
+                    if matched {
+                        active = true;
+                    }
+                    if active {
+                        *out = true;
+                    }
+                    if path.get(j) == Some(&b'/') {
+                        active = false;
+                    }
+                }
+            }
+            Token::DoubleStar => {
+                let mut active = false;
+                for (&matched, out) in dp.iter().zip(next.iter_mut()) {
+                    if matched {
+                        active = true;
+                    }
+                    if active {
+                        *out = true;
+                    }
+                }
+            }
+            Token::DoubleStarSlash => {
+                let mut active = false;
+                for (j, &matched) in dp.iter().enumerate() {
+                    if matched {
+                        next[j] = true;
+                        active = true;
+                    }
+                    if active && path.get(j) == Some(&b'/') {
+                        next[j + 1] = true;
+                    }
+                }
+            }
         }
-        Some(b'*') => {
-            let rest = &pattern[1..];
-            let limit = path
-                .iter()
-                .position(|byte| *byte == b'/')
-                .unwrap_or(path.len());
-            (0..=limit).any(|split| matches_from(rest, &path[split..]))
-        }
-        Some(literal) => path.first() == Some(literal) && matches_from(&pattern[1..], &path[1..]),
+        std::mem::swap(&mut dp, &mut next);
     }
+
+    dp[n]
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyLayer {
     replica: Option<crate::import_authorization::ReplicaPolicy>,
     defaults: Option<toml::Value>,
@@ -333,6 +408,26 @@ struct PolicyLayer {
     contribution: Option<ContributionLayer>,
     candidates: Option<CandidatesLayer>,
     trailers: Option<TrailersLayer>,
+    #[allow(dead_code)]
+    git: Option<GitLayer>,
+    // Operator policy also carries gate tables validated by `gates::parse_operator_text`.
+    #[allow(dead_code)]
+    confine: Option<toml::Value>,
+    #[allow(dead_code)]
+    selection: Option<toml::Value>,
+    #[allow(dead_code)]
+    budget: Option<toml::Value>,
+    #[allow(dead_code)]
+    probes: Option<toml::Value>,
+    #[allow(dead_code)]
+    gates: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitLayer {
+    #[allow(dead_code)]
+    allow_local_identity: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -342,22 +437,26 @@ struct TrailersLayer {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IntegrationLayer {
     shapes: Option<Vec<String>>,
     history: Option<History>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CandidatesLayer {
     evaluation_reuse: Option<EvaluationReuse>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ContributionLayer {
     history: Option<History>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyLayerPolicy {
     forbid_self_approval: Option<bool>,
     review_clearance: Option<DeclaredClearance>,
@@ -374,6 +473,7 @@ struct PolicyLayerPolicy {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReviewLayer {
     rounds: Option<std::num::NonZeroU32>,
     final_round_max_lines: Option<std::num::NonZeroU64>,
@@ -381,11 +481,13 @@ struct ReviewLayer {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProvenanceLayer {
     git_identity: Option<GitIdentityMode>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DangerLayer {
     paths: Option<Vec<String>>,
     acknowledged_safe: Option<Vec<String>>,
@@ -550,18 +652,17 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
     for (source, layer) in layers {
         if let Some(raw) = layer.replica {
             sources.record("replica".into(), &source);
-            let disabled = replica.provisional_enabled == Some(false)
-                || raw.provisional_enabled == Some(false);
+            let provisional_enabled = match (replica.provisional_enabled, raw.provisional_enabled) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (None, None) => None,
+            };
             let mut protected = replica.protected_targets.clone();
             protected.extend(raw.protected_targets.iter().cloned());
             if source != PROJECT_SOURCE {
                 replica = raw;
-            } else {
-                replica.provisional_enabled = raw.provisional_enabled;
             }
-            if disabled {
-                replica.provisional_enabled = Some(false);
-            }
+            replica.provisional_enabled = provisional_enabled;
             protected.sort();
             protected.dedup();
             replica.protected_targets = protected;
@@ -665,7 +766,7 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
         }
         if let Some(raw) = layer.review {
             if let Some(rounds) = raw.rounds {
-                review.rounds = Some(rounds);
+                review.rounds = Some(review.rounds.map_or(rounds, |old| old.min(rounds)));
                 sources.record(format!("review.rounds={rounds}"), &source);
             }
             if let Some(max_lines) = raw.final_round_max_lines {
@@ -1152,5 +1253,162 @@ mod tests {
         assert_eq!(layered.policy.scope_growth_advisory_factor, Some(1.5));
         assert_eq!(layered.policy.scope_growth_advisory_lines, Some(25));
         assert_eq!(layered.policy.scope_new_files_advisory, Some(2));
+    }
+
+    #[test]
+    fn unknown_policy_toml_keys_are_refused() {
+        for bad in [
+            "[polcy]\nforbid_self_approval = true\n",
+            "[policy]\nforbid_self_approvals = true\n",
+            "[review]\nround = 2\n",
+            "[danger]\npath = [\"src/**\"]\n",
+            "[integration]\nshape = \"ff-only\"\n",
+            "[candidates]\nreuse = \"never\"\n",
+            "[contribution]\nmode = \"squash\"\n",
+            "[provenance]\nidentity = \"shared\"\n",
+            "[git]\nunknown = true\n",
+        ] {
+            assert!(
+                validate_operator_text(bad).is_err(),
+                "expected refusal for {bad:?}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let operator = dir.path().join("operator-policy.toml");
+            assert!(
+                layered_with_operator(&operator, Some((".arc/policy.toml".into(), bad.into())))
+                    .is_err(),
+                "expected project-layer refusal for {bad:?}"
+            );
+        }
+
+        // Valid git and operator gate tables remain accepted.
+        assert!(validate_operator_text("[git]\nallow_local_identity = true\n").is_ok());
+        assert!(validate_operator_text("[gates.unit]\ncommand = \"true\"\n").is_ok());
+        assert!(validate_operator_text("[budget]\nraise = \"0%\"\n").is_ok());
+    }
+
+    #[test]
+    fn review_rounds_layers_strictest_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let operator = dir.path().join("operator-policy.toml");
+
+        fs::write(&operator, "[review]\nrounds = 5\n").unwrap();
+        let project_stricter = layered_with_operator(
+            &operator,
+            Some((".arc/policy.toml".into(), "[review]\nrounds = 2\n".into())),
+        )
+        .unwrap();
+        assert_eq!(project_stricter.review.rounds, std::num::NonZeroU32::new(2));
+
+        fs::write(&operator, "[review]\nrounds = 1\n").unwrap();
+        let operator_stricter = layered_with_operator(
+            &operator,
+            Some((".arc/policy.toml".into(), "[review]\nrounds = 4\n".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            operator_stricter.review.rounds,
+            std::num::NonZeroU32::new(1)
+        );
+    }
+
+    #[test]
+    fn danger_source_roots_enforce_path_boundary() {
+        let danger = Danger {
+            paths: vec!["src/danger.rs".into()],
+            acknowledged_safe: vec![],
+            source_roots: vec!["src".into()],
+        };
+        assert!(
+            danger.classification_problem(b"src/unclassified.rs")
+                == Some(ClassificationProblem::Unclassified)
+        );
+        assert!(danger.classification_problem(b"src") == Some(ClassificationProblem::Unclassified));
+        assert!(danger.classification_problem(b"src_extra/foo.rs").is_none());
+        assert!(danger.classification_problem(b"src/danger.rs").is_none());
+
+        let trailing_slash = Danger {
+            paths: vec![],
+            acknowledged_safe: vec![],
+            source_roots: vec!["src/".into()],
+        };
+        assert!(
+            trailing_slash.classification_problem(b"src/file.rs")
+                == Some(ClassificationProblem::Unclassified)
+        );
+        assert!(trailing_slash
+            .classification_problem(b"src_extra/foo.rs")
+            .is_none());
+        assert!(trailing_slash.classification_problem(b"src").is_none());
+    }
+
+    #[test]
+    fn replica_layering_preserves_project_provisional_enabled_when_operator_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let operator = dir.path().join("operator-policy.toml");
+        fs::write(
+            &operator,
+            "[replica]\ntrusted_review_replicas = [\"peer-1\"]\nprotected_targets = [\"op-target\"]\n",
+        )
+        .unwrap();
+
+        let layered = layered_with_operator(
+            &operator,
+            Some((
+                ".arc/policy.toml".into(),
+                "[replica]\nprovisional_enabled = true\nprotected_targets = [\"proj-target\"]\n"
+                    .into(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(layered.replica.provisional_enabled, Some(true));
+        assert_eq!(layered.replica.trusted_review_replicas, vec!["peer-1"]);
+        assert_eq!(
+            layered.replica.protected_targets,
+            vec!["op-target", "proj-target"]
+        );
+
+        // Explicit false on either layer still wins.
+        fs::write(&operator, "[replica]\nprovisional_enabled = false\n").unwrap();
+        let operator_disabled = layered_with_operator(
+            &operator,
+            Some((
+                ".arc/policy.toml".into(),
+                "[replica]\nprovisional_enabled = true\n".into(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(operator_disabled.replica.provisional_enabled, Some(false));
+
+        fs::write(&operator, "[replica]\nprovisional_enabled = true\n").unwrap();
+        let project_disabled = layered_with_operator(
+            &operator,
+            Some((
+                ".arc/policy.toml".into(),
+                "[replica]\nprovisional_enabled = false\n".into(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(project_disabled.replica.provisional_enabled, Some(false));
+    }
+
+    #[test]
+    fn glob_match_handles_pathological_wildcards_linearly() {
+        assert!(!glob_match(
+            "**/**/**/**/**/**/**/**/**/**/**/**/x",
+            "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/y"
+        ));
+        assert!(!glob_match(
+            "*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/x",
+            "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/y"
+        ));
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "a"));
+        assert!(glob_match("**", ""));
+        assert!(glob_match("**", "a/b/c"));
+        assert!(glob_match("***", "a/b"));
+        assert!(glob_match("src/**/a/*.rs", "src/a/x.rs"));
+        assert!(glob_match("src/**/a/*.rs", "src/m/n/a/x.rs"));
+        assert!(!glob_match("src/**/a/*.rs", "src/m/n/a/b/x.rs"));
     }
 }
