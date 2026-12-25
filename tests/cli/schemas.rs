@@ -84,7 +84,7 @@ fn schema_constants() -> Vec<(String, String)> {
 }
 
 pub(super) fn collect_sources(at: &Path, sources: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(at).unwrap().filter_map(Result::ok) {
+    for entry in std::fs::read_dir(at).unwrap().map(Result::unwrap) {
         let path = entry.path();
         if path.is_dir() {
             collect_sources(&path, sources);
