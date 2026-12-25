@@ -13,7 +13,7 @@
 //! whose `decision` names the conclusion.
 
 use super::{
-    append_event, create_artifact, heading_from_topic, lock_journal_transition,
+    append_event, commit_body_and_events, heading_from_topic, lock_journal_transition,
     parse_artifact_name, resolve_dir, valid_topic, JournalEvent,
 };
 use crate::commands::Ctx;
@@ -1776,21 +1776,21 @@ pub(crate) fn start(
     body.push_str(&format!(
         "A progress series. Its items are journal events; read them with `arc progress {filename}`.\n"
     ));
-    create_artifact(&dir, &dir.join(&filename), &body)?;
+    let mut records = Vec::with_capacity(1 + validated_waves.len() + items.len());
     let mut note = JournalEvent::base(ctx, now, topic, "note");
     note.file = Some(filename.clone());
     note.title = Some(title);
     note.series.follows = follows.map(str::to_string);
     note.series.gated_waves = gated_waves;
     note.series.proof = proof.filter(|mode| *mode != ProofMode::None);
-    append_event(ctx, &dir, &note)?;
+    records.push(note);
     for (wave_id, wave_title, wave_gated) in validated_waves {
         let mut event = JournalEvent::base(ctx, now, topic, "wave-declared");
         event.file = Some(filename.clone());
         event.series.wave = Some(wave_id);
         event.series.wave_title = wave_title;
         event.series.wave_gated = wave_gated;
-        append_event(ctx, &dir, &event)?;
+        records.push(event);
     }
     for (index, item) in items.iter().enumerate() {
         let mut event = JournalEvent::base(ctx, now, topic, "item-added");
@@ -1800,8 +1800,9 @@ pub(crate) fn start(
         event.series.initial = true;
         event.series.item_source = resolved_sources.get(&index).cloned();
         event.series.wave = item_waves.get(&index).cloned();
-        append_event(ctx, &dir, &event)?;
+        records.push(event);
     }
+    commit_body_and_events(ctx, &dir, &filename, None, body, &records, &[])?;
     Ok(filename)
 }
 

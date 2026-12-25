@@ -719,43 +719,19 @@ pub(crate) fn start(
         event.milestone.milestone_wave_title = title;
         records.push(event);
     }
-    publish_start(&dir, &file, body, &records)?;
+    publish_start(&dir, &file, body, &records, &_events)?;
     Ok(file)
 }
 
 /// Publish the body and all starting waves as one recoverable journal write.
-fn publish_start(dir: &Path, file: &str, body: String, records: &[JournalEvent]) -> Result<()> {
-    use crate::journal_exchange::{BundledArtifact, HOT_STORAGE};
-    let basis = super::event_log_bytes(dir)?;
-    super::check_event_tail(dir, basis.as_bytes())?;
-    let mut events = basis.clone();
-    let mut raw_records = Vec::new();
-    for record in records {
-        let raw = serde_json::value::to_raw_value(record)?;
-        events.push_str(raw.get());
-        events.push('\n');
-        raw_records.push(raw);
-    }
-    let pending = super::ExchangeTransaction {
-        bodies: vec![BundledArtifact {
-            file: file.to_string(),
-            storage: HOT_STORAGE.to_string(),
-            digest: crate::journal_exchange::body_digest(&body),
-            body,
-            events: raw_records,
-        }],
-        body_bases: Some(vec![None]),
-        attachments: Vec::new(),
-        events,
-        events_basis: Some(basis),
-        receipt: None,
-        promotion: None,
-    };
-    super::publish_exchange_file(
-        &super::exchange_pending_path(dir),
-        &serde_json::to_vec(&pending)?,
-    )?;
-    super::finish_exchange_transaction(dir)
+fn publish_start(
+    dir: &Path,
+    file: &str,
+    body: String,
+    records: &[JournalEvent],
+    events: &super::JournalTransitionLock,
+) -> Result<()> {
+    super::publish_body_and_events_locked(dir, file, None, body, records, Vec::new(), false, events)
 }
 
 struct Open {

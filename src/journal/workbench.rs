@@ -1624,7 +1624,7 @@ fn outcome(dir: &Path, event: &JournalEvent) -> Outcome {
         return Outcome::Recorded;
     }
     match prepared {
-        Some(prepared) if last_record(&prepared.events, &name) == Some(line.as_str()) => {
+        Some(prepared) if last_record(prepared.staged_events(), &name) == Some(line.as_str()) => {
             Outcome::Prepared(super::exchange_refusal(
                 dir,
                 &prepared,
@@ -2584,6 +2584,7 @@ mod tests {
             attachments: Vec::new(),
             events,
             events_basis: Some(String::new()),
+            events_delta: None,
             receipt: None,
             promotion: None,
         };

@@ -148,7 +148,27 @@ impl Scanner {
                 }
             }
         }
-        for (start, run) in runs(scan_network, |c| c.is_ascii_hexdigit() || c == ':') {
+        for (mut start, mut run) in runs(scan_network, |c| c.is_ascii_hexdigit() || c == ':') {
+            if run.starts_with(':') && !run.starts_with("::") {
+                start += 1;
+                run = &run[1..];
+            } else if scan_network[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let followed_by_alnum = scan_network[start + run.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if followed_by_alnum {
+                let Some((prefix, _)) = run.rsplit_once(':') else {
+                    continue;
+                };
+                run = prefix;
+            }
             if run.matches(':').count() >= 2 {
                 let parsed = run
                     .parse::<Ipv6Addr>()
@@ -156,9 +176,10 @@ impl Scanner {
                     .map(|address| (run, address))
                     .or_else(|| {
                         let trimmed = run.strip_suffix(':')?;
-                        (!run.ends_with("::"))
-                            .then(|| trimmed.parse::<Ipv6Addr>().ok().map(|addr| (trimmed, addr)))
-                            .flatten()
+                        trimmed
+                            .parse::<Ipv6Addr>()
+                            .ok()
+                            .map(|address| (trimmed, address))
                     })
                     .filter(|(_, address)| private_v6(*address));
                 if let Some((candidate, _)) = parsed {
@@ -257,9 +278,33 @@ fn tokens(line: &str) -> Vec<(usize, &str)> {
     };
     runs(line, |c| !separator(c))
         .into_iter()
-        .map(|(start, token)| (start, token.trim_end_matches(['.', ':', '!', '?'])))
+        .map(|(start, token)| (start, trim_trailing_punctuation(token)))
         .filter(|(_, token)| !token.is_empty())
         .collect()
+}
+
+/// Strip sentence punctuation from the end of a token while preserving a
+/// trailing `::` zero-compression suffix on an IPv6 address (and removing any
+/// single extra `:` separator after it, such as `fd12:3456:::`).
+fn trim_trailing_punctuation(mut token: &str) -> &str {
+    loop {
+        if let Some(stripped) = token.strip_suffix(['.', '!', '?']) {
+            token = stripped;
+        } else if let Some(stripped) = token.strip_suffix(':') {
+            if stripped.ends_with(':') {
+                if stripped.ends_with("::") {
+                    token = stripped;
+                } else {
+                    break;
+                }
+            } else {
+                token = stripped;
+            }
+        } else {
+            break;
+        }
+    }
+    token
 }
 
 fn runs(text: &str, member: impl Fn(char) -> bool) -> Vec<(usize, &str)> {
@@ -428,6 +473,57 @@ mod tests {
                 (Kind::PrivateAddress, "fd12:3456::1".to_string()),
                 (Kind::LocalPath, "/home/a/notes.md".to_string()),
             ]
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456::1:/home/a/notes.md\n"),
+            "scp [private address]:[local path]\n"
+        );
+        assert_eq!(
+            kinds(&scanner, "scp fd12:3456:::/home/a/notes.md"),
+            vec![
+                (Kind::PrivateAddress, "fd12:3456::".to_string()),
+                (Kind::LocalPath, "/home/a/notes.md".to_string()),
+            ]
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456:::/home/a/notes.md\n"),
+            "scp [private address]:[local path]\n"
+        );
+        assert_eq!(
+            scanner.strip("host:fd12:3456::1:/home/a/notes.md\n"),
+            "host:[private address]:[local path]\n"
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456::1:file.txt\n"),
+            "scp [private address]:file.txt\n"
+        );
+        assert_eq!(
+            scanner.strip("via fd12:3456::.\n"),
+            "via [private address].\n"
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456::1:C:\\Users\\bob\\notes.md\n"),
+            "scp [private address]:[local path]\n"
+        );
+    }
+
+    #[test]
+    fn ipv6_colon_handling_avoids_over_redacting_normal_colons() {
+        let scanner = Scanner::new(Vec::<PathBuf>::new());
+        for text in [
+            "fd12::foo and fd12:3456::status and fe80::new",
+            "std::fs::read and a:b:c and fd12:3456::1::",
+            "café:\\Users\\bob\\notes.md and é:\\Users\\bob\\x",
+        ] {
+            assert_eq!(kinds(&scanner, text), vec![], "{text}");
+        }
+        assert_eq!(
+            scanner.strip("scp ::1:/home/a/notes.md\n"),
+            "scp ::1:[local path]\n"
+        );
+        assert_eq!(
+            scanner.strip("café=C:\\Users\\dana\\x\n"),
+            "café=[local path]\n"
         );
     }
 }

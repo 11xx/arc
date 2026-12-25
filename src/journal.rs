@@ -4152,6 +4152,7 @@ fn import_artifacts(ctx: &Ctx, input: &str, dry_run: bool) -> Result<i32> {
         attachments: staged_attachments,
         events,
         events_basis,
+        events_delta: None,
         receipt: Some(receipt),
         promotion: None,
     };
@@ -4212,7 +4213,23 @@ struct StagedAttachment {
     attachment: attachments::BundledAttachment,
 }
 
-/// The prepared bodies, complete event log, and receipt are one recoverable unit.
+/// Incremental event-log append carried by an [`ExchangeTransaction`].
+///
+/// Ordinary writes stage only the new JSONL lines and the prior log's byte
+/// length and SHA-256 digest instead of duplicating the full event log into
+/// `exchange/pending.json`. Commit and recovery verify the existing prefix
+/// against `basis_len` and `basis_sha256` and write only the remaining tail at
+/// a positioned offset (never `O_APPEND`), rolling back via
+/// `set_len(basis_len)` and `sync_data()` if writing fails before completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventsDelta {
+    basis_len: u64,
+    basis_sha256: String,
+    appended: String,
+}
+
+/// The prepared bodies, event log (full or delta), and receipt are one recoverable unit.
 /// Imports require explicit recovery; ordinary appends and promotions recover before writes.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4222,13 +4239,26 @@ struct ExchangeTransaction {
     body_bases: Option<Vec<Option<String>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<StagedAttachment>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     events: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     events_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    events_delta: Option<EventsDelta>,
     #[serde(default)]
     receipt: Option<crate::journal_exchange::ImportReceipt>,
     #[serde(default)]
     promotion: Option<PromotionCommit>,
+}
+
+impl ExchangeTransaction {
+    /// The event lines staged by this transaction, whether carried as a full
+    /// log snapshot or as an incremental delta.
+    fn staged_events(&self) -> &str {
+        self.events_delta
+            .as_ref()
+            .map_or(self.events.as_str(), |delta| delta.appended.as_str())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4352,7 +4382,16 @@ fn commit_exchange_transaction(hot: &Path) -> Result<()> {
             bail!("journal body {} changed after exchange preparation or has no recorded baseline; recovery refuses to overwrite it", artifact.file);
         }
     }
-    validate_prepared_log(hot, &pending.events, pending.events_basis.as_deref())?;
+    if pending.events_delta.is_some()
+        && (!pending.events.is_empty() || pending.events_basis.is_some())
+    {
+        bail!("invalid pending journal exchange: carries both full event log and delta");
+    }
+    if let Some(delta) = &pending.events_delta {
+        validate_prepared_delta(hot, delta)?;
+    } else {
+        validate_prepared_log(hot, &pending.events, pending.events_basis.as_deref())?;
+    }
     if let Some(commit) = &pending.promotion {
         if commit.prepared.global != hot
             || commit.filename.contains(['/', '\\'])
@@ -4411,9 +4450,14 @@ fn commit_exchange_transaction(hot: &Path) -> Result<()> {
         }
     }
     writable_event_log(hot)?;
-    publish_exchange_file(&hot.join("events.jsonl"), pending.events.as_bytes())?;
-    forget_projection(hot);
-    verify_prepared_log(hot, &pending.events)?;
+    if let Some(delta) = &pending.events_delta {
+        apply_events_delta(hot, delta)?;
+        forget_projection(hot);
+    } else {
+        publish_exchange_file(&hot.join("events.jsonl"), pending.events.as_bytes())?;
+        forget_projection(hot);
+        verify_prepared_log(hot, &pending.events)?;
+    }
     if let Some(commit) = &pending.promotion {
         let events = read_events(hot)?;
         if !promotion_event_recorded(&events, &commit.prepared.promoted)? {
@@ -4498,10 +4542,143 @@ fn validate_prepared_log(hot: &Path, expected: &str, basis: Option<&str>) -> Res
     check_event_tail(hot, expected.as_bytes())
 }
 
+fn events_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn prepare_events_delta(dir: &Path, records: &[JournalEvent]) -> Result<EventsDelta> {
+    let basis = event_log_raw(dir)?;
+    check_event_tail(dir, &basis)?;
+    let basis_len = basis.len() as u64;
+    let basis_sha256 = events_digest(&basis);
+    let mut appended = String::new();
+    for event in records {
+        appended.push_str(&serde_json::to_string(event)?);
+        appended.push('\n');
+    }
+    Ok(EventsDelta {
+        basis_len,
+        basis_sha256,
+        appended,
+    })
+}
+
+fn log_matches_delta_basis(dir: &Path, delta: &EventsDelta) -> bool {
+    event_log_raw(dir).ok().is_some_and(|raw| {
+        raw.len() as u64 == delta.basis_len && events_digest(&raw) == delta.basis_sha256
+    })
+}
+
+fn validate_delta_against_bytes(current: &[u8], delta: &EventsDelta) -> Result<(usize, usize)> {
+    if !valid_digest(&delta.basis_sha256)
+        || (!delta.appended.is_empty() && !delta.appended.ends_with('\n'))
+    {
+        bail!("invalid event delta in pending journal exchange");
+    }
+    let basis_len = usize::try_from(delta.basis_len)
+        .context("prepared event delta basis length overflows usize")?;
+    let expected_len = basis_len
+        .checked_add(delta.appended.len())
+        .context("prepared event delta length overflow")?;
+    if current.len() < basis_len || current.len() > expected_len {
+        bail!("journal event log changed after exchange preparation; recovery refuses to overwrite it");
+    }
+    if basis_len > 0 && current[basis_len - 1] != b'\n' {
+        bail!("journal event log basis does not end on a line boundary");
+    }
+    if events_digest(&current[..basis_len]) != delta.basis_sha256 {
+        bail!("journal event log changed after exchange preparation; recovery refuses to overwrite it");
+    }
+    let written_tail = &current[basis_len..];
+    if !delta.appended.as_bytes().starts_with(written_tail) {
+        bail!("journal event log changed after exchange preparation; recovery refuses to overwrite it");
+    }
+    Ok((basis_len, expected_len))
+}
+
+fn validate_prepared_delta(hot: &Path, delta: &EventsDelta) -> Result<()> {
+    let current = event_log_raw(hot)?;
+    validate_delta_against_bytes(&current, delta)?;
+    Ok(())
+}
+
+/// Apply `delta` to `hot/events.jsonl` using a positioned write (never
+/// `O_APPEND`) and `sync_data()`. If writing fails before completion, the file
+/// is truncated back to `delta.basis_len` and synced so no torn tail remains.
+fn apply_events_delta(hot: &Path, delta: &EventsDelta) -> Result<()> {
+    let path = hot.join("events.jsonl");
+    let existed = path.try_exists()?;
+    apply_events_delta_to_path(&path, delta, |file, bytes| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_data()
+    })?;
+    if !existed {
+        File::open(hot)
+            .with_context(|| format!("cannot fsync {}", hot.display()))?
+            .sync_all()
+            .with_context(|| format!("cannot fsync {}", hot.display()))?;
+    }
+    Ok(())
+}
+
+fn apply_events_delta_to_path(
+    path: &Path,
+    delta: &EventsDelta,
+    write_tail: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let mut current = Vec::new();
+    file.read_to_end(&mut current)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let (basis_len, expected_len) = validate_delta_against_bytes(&current, delta)?;
+    let written_len = current.len() - basis_len;
+    let remaining = &delta.appended.as_bytes()[written_len..];
+    if !remaining.is_empty() {
+        let write_offset = current.len() as u64;
+        let write_result = (|| -> std::io::Result<()> {
+            file.seek(SeekFrom::Start(write_offset))?;
+            write_tail(&mut file, remaining)
+        })();
+        if let Err(error) = write_result {
+            let _ = file.set_len(delta.basis_len);
+            let _ = file.sync_data();
+            return Err(
+                anyhow::Error::new(error).context(format!("cannot append to {}", path.display()))
+            );
+        }
+    } else {
+        file.sync_data()
+            .with_context(|| format!("cannot sync {}", path.display()))?;
+    }
+    let final_len = file
+        .metadata()
+        .with_context(|| format!("cannot stat {}", path.display()))?
+        .len();
+    if final_len != expected_len as u64 {
+        bail!("published journal event log failed length read-back verification");
+    }
+    let mut verified_tail = vec![0u8; delta.appended.len()];
+    file.seek(SeekFrom::Start(delta.basis_len))?;
+    file.read_exact(&mut verified_tail)?;
+    if verified_tail != delta.appended.as_bytes() {
+        bail!("published journal event log failed read-back verification");
+    }
+    Ok(())
+}
+
 fn writable_event_log(hot: &Path) -> Result<()> {
     std::fs::OpenOptions::new()
+        .write(true)
         .create(true)
-        .append(true)
+        .truncate(false)
         .open(hot.join("events.jsonl"))
         .with_context(|| format!("cannot open {}", hot.join("events.jsonl").display()))?;
     Ok(())
@@ -4671,6 +4848,7 @@ fn stage_memory_promotion(
         attachments: staged_attachments,
         events,
         events_basis: Some(events_basis),
+        events_delta: None,
         receipt: None,
         promotion: Some(PromotionCommit {
             project: project.to_path_buf(),
@@ -5295,7 +5473,7 @@ fn read_spooled(path: &Path) -> Result<SpooledWrite> {
     Ok(spooled)
 }
 
-/// File one spooled write, attachments and artifact first and event last.
+/// File one spooled write through the recoverable journal transaction.
 fn promote_one(
     ctx: &Ctx,
     journal: &Path,
@@ -5315,15 +5493,11 @@ fn promote_one(
             bail!("{existing}; source item already filed");
         }
     }
-    let mut decoded_attachments = Vec::with_capacity(spooled.attachments.len());
     for attachment in &spooled.attachments {
-        let (id, bytes) = attachment.validate_and_decode()?;
+        let (id, _) = attachment.validate_and_decode()?;
         attachments::check_destination_available(journal, &id)?;
-        decoded_attachments.push((id, bytes));
     }
-    for (id, bytes) in &decoded_attachments {
-        attachments::store_bytes(journal, id, bytes, None, None)?;
-    }
+    event.promoted_by = promoter.map(str::to_string);
     if let (Some(filename), Some(body)) = (&spooled.filename, &spooled.body) {
         let (_, _) = check_artifact_name(ctx, filename)?;
         // The name is allocated where the journal is reachable, which is here
@@ -5331,12 +5505,30 @@ fn promote_one(
         // collides with is whatever was filed while it waited.
         let filename = allocate_artifact_name(journal, filename)?;
         let path = journal.join(&filename);
-        create_artifact(journal, &path, body)?;
-        event.file = Some(filename);
+        event.file = Some(filename.clone());
+        let staged: Vec<StagedAttachment> = spooled
+            .attachments
+            .iter()
+            .cloned()
+            .map(|attachment| StagedAttachment {
+                storage: crate::journal_exchange::HOT_STORAGE.to_string(),
+                attachment,
+            })
+            .collect();
+        commit_body_and_events_staged(
+            ctx,
+            journal,
+            &filename,
+            None,
+            body.clone(),
+            std::slice::from_ref(&event),
+            staged,
+            false,
+        )?;
         filed = format!(" -> {}", path.display());
+    } else {
+        append_event(ctx, journal, &event)?;
     }
-    event.promoted_by = promoter.map(str::to_string);
-    append_event(ctx, journal, &event)?;
     Ok(filed)
 }
 
@@ -8510,6 +8702,45 @@ fn commit_body_and_event(
     )
 }
 
+fn staged_attachments(
+    images: &[attachments::ValidatedAttachment],
+    cold: bool,
+) -> Vec<StagedAttachment> {
+    let storage = if cold {
+        crate::journal_exchange::COLD_STORAGE
+    } else {
+        crate::journal_exchange::HOT_STORAGE
+    };
+    images
+        .iter()
+        .map(|image| StagedAttachment {
+            storage: storage.to_string(),
+            attachment: image.to_bundled(),
+        })
+        .collect()
+}
+
+fn commit_body_and_events(
+    ctx: &Ctx,
+    dir: &Path,
+    filename: &str,
+    existing_body_digest: Option<String>,
+    new_body: String,
+    records: &[JournalEvent],
+    images: &[attachments::ValidatedAttachment],
+) -> Result<()> {
+    commit_body_and_events_staged(
+        ctx,
+        dir,
+        filename,
+        existing_body_digest,
+        new_body,
+        records,
+        staged_attachments(images, false),
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_body_and_event_in(
     ctx: &Ctx,
@@ -8521,6 +8752,29 @@ fn commit_body_and_event_in(
     images: &[attachments::ValidatedAttachment],
     cold: bool,
 ) -> Result<()> {
+    commit_body_and_events_staged(
+        ctx,
+        dir,
+        filename,
+        existing_body_digest,
+        new_body,
+        std::slice::from_ref(event),
+        staged_attachments(images, cold),
+        cold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_body_and_events_staged(
+    ctx: &Ctx,
+    dir: &Path,
+    filename: &str,
+    existing_body_digest: Option<String>,
+    new_body: String,
+    records: &[JournalEvent],
+    attachments: Vec<StagedAttachment>,
+    cold: bool,
+) -> Result<()> {
     if filename.len() > MAX_ARTIFACT_FILENAME_BYTES {
         bail!(
             "artifact filename is too long ({} bytes; maximum is {MAX_ARTIFACT_FILENAME_BYTES} bytes)",
@@ -8530,7 +8784,50 @@ fn commit_body_and_event_in(
     if let Err(error) = ensure_bound(ctx, dir) {
         eprintln!("warning: could not record this journal's project binding: {error:#}");
     }
-    let _events = lock_journal_events(dir)?;
+    let events_lock = lock_journal_events(dir)?;
+    let needs_strict_check = records
+        .iter()
+        .any(|event| event.relation.is_some() || event.deployment.is_some());
+    if needs_strict_check {
+        let events = read_events_strict_in(dir)?.unwrap_or_default();
+        for event in records {
+            if let Some(link) = &event.relation {
+                link.check_write(ctx, dir, &events)?;
+            }
+            if let Some(receipt) = &event.deployment {
+                receipt.submission.check_write(dir, &events)?;
+            }
+        }
+    }
+    publish_body_and_events_locked(
+        dir,
+        filename,
+        existing_body_digest,
+        new_body,
+        records,
+        attachments,
+        cold,
+        &events_lock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_body_and_events_locked(
+    dir: &Path,
+    filename: &str,
+    existing_body_digest: Option<String>,
+    new_body: String,
+    records: &[JournalEvent],
+    attachments: Vec<StagedAttachment>,
+    cold: bool,
+    _events: &JournalTransitionLock,
+) -> Result<()> {
+    if filename.len() > MAX_ARTIFACT_FILENAME_BYTES {
+        bail!(
+            "artifact filename is too long ({} bytes; maximum is {MAX_ARTIFACT_FILENAME_BYTES} bytes)",
+            filename.len()
+        );
+    }
     std::fs::create_dir_all(dir)
         .with_context(|| format!("cannot create archive dir {}", dir.display()))?;
     let path = if cold {
@@ -8538,14 +8835,6 @@ fn commit_body_and_event_in(
     } else {
         dir.join(filename)
     };
-    if let Some(link) = &event.relation {
-        let events = read_events_strict_in(dir)?.unwrap_or_default();
-        link.check_write(ctx, dir, &events)?;
-    }
-    if let Some(receipt) = &event.deployment {
-        let events = read_events_strict_in(dir)?.unwrap_or_default();
-        receipt.submission.check_write(dir, &events)?;
-    }
     if existing_body_digest.is_none() && path.exists() {
         bail!(
             "cannot create {} (an artifact with this second's timestamp already exists)",
@@ -8553,11 +8842,7 @@ fn commit_body_and_event_in(
         );
     }
     writable_event_log(dir)?;
-    let basis = event_log_bytes(dir)?;
-    check_event_tail(dir, basis.as_bytes())?;
-    let mut events = basis.clone();
-    events.push_str(&serde_json::to_string(event)?);
-    events.push('\n');
+    let delta = prepare_events_delta(dir, records)?;
 
     let artifact = crate::journal_exchange::BundledArtifact {
         file: filename.to_string(),
@@ -8574,15 +8859,10 @@ fn commit_body_and_event_in(
     let pending = ExchangeTransaction {
         bodies: vec![artifact],
         body_bases: Some(vec![existing_body_digest.clone()]),
-        attachments: images
-            .iter()
-            .map(|image| StagedAttachment {
-                storage: crate::journal_exchange::HOT_STORAGE.to_string(),
-                attachment: image.to_bundled(),
-            })
-            .collect(),
-        events,
-        events_basis: Some(basis.clone()),
+        attachments,
+        events: String::new(),
+        events_basis: None,
+        events_delta: Some(delta.clone()),
         receipt: None,
         promotion: None,
     };
@@ -8594,7 +8874,7 @@ fn commit_body_and_event_in(
             // If neither the body nor events.jsonl moved off its baseline,
             // nothing durable was published yet: discard the uncommittable
             // intent so it cannot strand subsequent journal writes.
-            let log_unchanged = event_log_bytes(dir).ok().as_deref() == Some(basis.as_str());
+            let log_unchanged = log_matches_delta_basis(dir, &delta);
             let body_unchanged = match &existing_body_digest {
                 None => !path.exists(),
                 Some(expected) => body_digest(&path).ok().as_deref() == Some(expected.as_str()),
@@ -9297,8 +9577,7 @@ fn note(
     }
     let now = Utc::now();
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let filename = allocate_artifact_name(&dir, &format!("{stamp}-{topic}-{}.md", kind.as_str()))?;
-    let path = dir.join(&filename);
+    let base_filename = format!("{stamp}-{topic}-{}.md", kind.as_str());
 
     // A derived prelude sits above the body and is never enough on its own:
     // machine-readable state is the cheap half, and an artifact carrying only
@@ -9309,7 +9588,7 @@ fn note(
         contents = apply_planner_headers(&contents, planners);
     }
     let mut event = JournalEvent::base(ctx, now, topic, "note");
-    event.file = Some(filename.clone());
+    event.file = Some(base_filename.clone());
     event.title = title.map(str::to_string);
     event.source = source;
     event.item_key = item_key;
@@ -9390,29 +9669,22 @@ fn note(
             return Ok(0);
         }
     }
-    for att in &loaded_attachments {
-        match attachments::store_bytes(&dir, &att.id, &att.bytes, None, None) {
-            Ok(()) => {}
-            Err(error) if out_of_reach(&error) => {
-                return spool_write(
-                    ctx,
-                    &stamp,
-                    kind.as_str(),
-                    topic,
-                    &event,
-                    Some(&contents),
-                    spooled_attachments(),
-                );
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    // The artifact is the first thing written, so a journal this process
-    // cannot reach fails here with nothing on disk and the write spools
-    // instead. Anything else is a real failure and is reported as one.
-    match create_artifact(&dir, &path, &contents) {
+    // Allocate the filename under the transition lock so concurrent same-second
+    // writes serialize cleanly onto `-2.md` instead of colliding.
+    let filename = allocate_artifact_name(&dir, &base_filename)?;
+    let path = dir.join(&filename);
+    event.file = Some(filename.clone());
+    match commit_body_and_event(
+        ctx,
+        &dir,
+        &filename,
+        None,
+        contents.clone(),
+        &event,
+        &loaded_attachments,
+    ) {
         Ok(()) => {}
-        Err(error) if out_of_reach(&error) => {
+        Err(error) if out_of_reach(&error) && !path.exists() => {
             return spool_write(
                 ctx,
                 &stamp,
@@ -9425,7 +9697,6 @@ fn note(
         }
         Err(error) => return Err(error),
     }
-    append_event(ctx, &dir, &event)?;
     if kind == JournalKind::Conclusion {
         if let (Ok(events), Ok(names)) = (read_events(&dir), sorted_artifact_names(&dir)) {
             let consumed = consumed_files(&events);
@@ -9493,33 +9764,6 @@ fn allocate_artifact_name(hot: &Path, filename: &str) -> Result<String> {
     uniquified(filename, |candidate| {
         hot.join(candidate).exists() || cold.join(candidate).exists()
     })
-}
-
-/// Write one artifact, creating the journal directory if it is absent.
-///
-/// Exclusive creation: the caller allocates a free name, and a collision that
-/// survives that allocation must fail loudly rather than silently overwrite a
-/// queued artifact.
-fn create_artifact(dir: &Path, path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write;
-    let _events = lock_journal_events(dir)?;
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("cannot create archive dir {}", dir.display()))?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path).with_context(|| {
-        format!(
-            "cannot create {} (an artifact with this second's timestamp already exists)",
-            path.display()
-        )
-    })?;
-    f.write_all(contents.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn log_line(
@@ -10936,19 +11180,10 @@ fn position(
         (None, _) => body,
     };
     let block = format!("\n{heading}\n\n{}\n", position_body.trim_end_matches('\n'));
-    let attachment_store = if archived {
-        archive_dir(&dir)
-    } else {
-        dir.clone()
-    };
-    for att in &loaded_attachments {
-        attachments::store_bytes(&attachment_store, &att.id, &att.bytes, None, None)?;
-    }
-
-    // Append-only write: O_APPEND places the block at the current end even if
-    // another writer added a position since, so concurrent appends never clobber
-    // each other the way a read-modify-write would.
-    append_raw_nofollow(&path, block.as_bytes())?;
+    let basis = crate::journal_exchange::body_digest(&artifact_text);
+    let mut contents = String::with_capacity(artifact_text.len() + block.len());
+    contents.push_str(&artifact_text);
+    contents.push_str(&block);
 
     let mut event = prospective;
     event.file = Some(filename.to_string());
@@ -10968,7 +11203,16 @@ fn position(
         event.question_id = Some(question);
         event.option = Some(option);
     }
-    append_event(ctx, &dir, &event)?;
+    commit_body_and_event_in(
+        ctx,
+        &dir,
+        filename,
+        Some(basis),
+        contents,
+        &event,
+        &loaded_attachments,
+        archived,
+    )?;
     for att in &loaded_attachments {
         eprintln!(
             "attached: {} ({}, {} bytes)",
@@ -11244,40 +11488,32 @@ fn evidence(
     event.evidence_payload_digest = payload;
     event.relation = relation;
     event.deployment = deployment;
-    if event.source.is_some() || typed {
-        let mut contents =
-            std::io::read_to_string(workbench::open_journal_file(&dir, false, filename)?)?;
-        let basis = crate::journal_exchange::body_digest(&contents);
-        let block = block_bytes(&heading, &body);
-        contents.push_str(&block);
-        if event.evidence_payload_digest.is_some() {
-            event.digest = Some(crate::journal_exchange::body_digest(&block));
-            if event.relation.is_some() {
-                event.relation_scope = Some(crate::journal_exchange::body_digest(&contents));
-            }
-            if typed && !event.known() {
-                bail!("typed evidence requires a declared actor or harness and session and valid metadata at or before recording");
-            }
-            let mut events = recorded;
-            events.push(event.clone());
-            check_evidence_blocks_in(Some(&dir), &contents, &events, filename)?;
+    let mut contents =
+        std::io::read_to_string(workbench::open_journal_file(&dir, false, filename)?)?;
+    let basis = crate::journal_exchange::body_digest(&contents);
+    let block = block_bytes(&heading, &body);
+    contents.push_str(&block);
+    if event.evidence_payload_digest.is_some() {
+        event.digest = Some(crate::journal_exchange::body_digest(&block));
+        if event.relation.is_some() {
+            event.relation_scope = Some(crate::journal_exchange::body_digest(&contents));
         }
-        commit_body_and_event(
-            ctx,
-            &dir,
-            filename,
-            Some(basis),
-            contents,
-            &event,
-            &loaded_attachments,
-        )?;
-    } else {
-        for att in &loaded_attachments {
-            attachments::store_bytes(&dir, &att.id, &att.bytes, None, None)?;
+        if typed && !event.known() {
+            bail!("typed evidence requires a declared actor or harness and session and valid metadata at or before recording");
         }
-        append_block(&path, &heading, &body)?;
-        append_event(ctx, &dir, &event)?;
+        let mut events = recorded;
+        events.push(event.clone());
+        check_evidence_blocks_in(Some(&dir), &contents, &events, filename)?;
     }
+    commit_body_and_event(
+        ctx,
+        &dir,
+        filename,
+        Some(basis),
+        contents,
+        &event,
+        &loaded_attachments,
+    )?;
     for att in &loaded_attachments {
         eprintln!(
             "attached: {} ({}, {} bytes)",
@@ -11592,11 +11828,6 @@ fn block_bytes(heading: &str, body: &str) -> String {
     format!("\n{heading}\n\n{}\n", body.trim_end_matches('\n'))
 }
 
-fn append_block(path: &Path, heading: &str, body: &str) -> Result<()> {
-    let block = block_bytes(heading, body);
-    append_raw_nofollow(path, block.as_bytes())
-}
-
 /// Pose a question only a person can settle.
 ///
 /// Placement is the whole design. An `opening` question is answered before any
@@ -11674,7 +11905,9 @@ fn question(
         "### Question {question_id} ({placement}, {ts}){settle_label} — {}",
         options.join(" | ")
     );
-    append_block(&path, &heading, &body)?;
+    let mut contents = read_to_string_nofollow(&path)?;
+    let basis = crate::journal_exchange::body_digest(&contents);
+    contents.push_str(&block_bytes(&heading, &body));
 
     let mut event = JournalEvent::base(ctx, now, &topic, "question");
     event.file = Some(filename.to_string());
@@ -11684,7 +11917,7 @@ fn question(
     // Absent means the classic default: a person. Recording it explicitly
     // would rewrite the meaning of every event already on disk.
     event.settle_by = settle_by;
-    append_event(ctx, &dir, &event)?;
+    commit_body_and_event(ctx, &dir, filename, Some(basis), contents, &event, &[])?;
     println!("{}", path.display());
     Ok(0)
 }
@@ -11820,8 +12053,7 @@ fn answer(
     let _transition = lock_journal_transition(&dir)?;
     let (dir, path, topic) = open_discussion_for_answer(ctx, filename)?;
     let events = read_events(&dir)?;
-    let artifact = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let artifact = read_to_string_nofollow(&path)?;
     let (_, unrecorded_answers) = unrecorded_question_blocks(&artifact, &events, filename);
     if unrecorded_answers.iter().any(|id| id == question_id) {
         bail!(
@@ -11908,14 +12140,17 @@ fn answer(
             format!("### Answer {question_id} = (none offered) {answer} ({who})")
         }
     };
-    append_block(&path, &heading, &body)?;
+    let block = block_bytes(&heading, &body);
+    let basis = crate::journal_exchange::body_digest(&artifact);
+    let mut contents = String::with_capacity(artifact.len() + block.len());
+    contents.push_str(&artifact);
+    contents.push_str(&block);
+    let cold = path.parent() != Some(dir.as_path());
 
     let mut event = JournalEvent::base(ctx, now, &topic, "answer");
     event.file = Some(filename.to_string());
     event.question_id = Some(question_id.to_string());
-    event.digest = Some(crate::journal_exchange::body_digest(&block_bytes(
-        &heading, &body,
-    )));
+    event.digest = Some(crate::journal_exchange::body_digest(&block));
     match chosen {
         Chosen::Offered(option) => event.option = Some(option.to_string()),
         Chosen::OffMenu(answer) => {
@@ -11923,7 +12158,16 @@ fn answer(
             event.off_menu = Some(true);
         }
     }
-    append_event(ctx, &dir, &event)?;
+    commit_body_and_event_in(
+        ctx,
+        &dir,
+        filename,
+        Some(basis),
+        contents,
+        &event,
+        &[],
+        cold,
+    )?;
     let mut post_events = events;
     post_events.push(event);
     drop(_transition);
@@ -12150,8 +12394,7 @@ fn batch_answer(ctx: &Ctx, handle: &str, batch_file: &str, body_file: Option<&st
         };
         if !targets.contains_key(&slot_info.file) {
             let (_hot, path, topic) = open_discussion_for_answer(ctx, &slot_info.file)?;
-            let artifact = std::fs::read_to_string(&path)
-                .with_context(|| format!("cannot read {}", path.display()))?;
+            let artifact = read_to_string_nofollow(&path)?;
             let (_, unrecorded_answers) =
                 unrecorded_question_blocks(&artifact, &events, &slot_info.file);
             targets.insert(slot_info.file.clone(), (path, topic, unrecorded_answers));
@@ -12313,20 +12556,11 @@ fn batch_answer(ctx: &Ctx, handle: &str, batch_file: &str, body_file: Option<&st
                         format!("### Answer {question_id} = (none offered) {text} ({who})")
                     }
                 };
-                if let Err(err) = append_block(&path, &heading, &body) {
-                    return if landed.is_empty() {
-                        Err(err)
-                    } else {
-                        Err(err.context(landed_context(slot, &landed)))
-                    };
-                }
-
+                let block = block_bytes(&heading, &body);
                 let mut event = JournalEvent::base(ctx, now, &topic, "answer");
                 event.file = Some(filename.clone());
                 event.question_id = Some(question_id.clone());
-                event.digest = Some(crate::journal_exchange::body_digest(&block_bytes(
-                    &heading, &body,
-                )));
+                event.digest = Some(crate::journal_exchange::body_digest(&block));
                 match &choice {
                     ResolvedChoice::Offered(option) => event.option = Some(option.clone()),
                     ResolvedChoice::OffMenu(text) => {
@@ -12334,7 +12568,24 @@ fn batch_answer(ctx: &Ctx, handle: &str, batch_file: &str, body_file: Option<&st
                         event.off_menu = Some(true);
                     }
                 }
-                if let Err(err) = append_event(ctx, &dir, &event) {
+                let cold = path.parent() != Some(dir.as_path());
+                let commit = read_to_string_nofollow(&path).and_then(|artifact| {
+                    let basis = crate::journal_exchange::body_digest(&artifact);
+                    let mut contents = String::with_capacity(artifact.len() + block.len());
+                    contents.push_str(&artifact);
+                    contents.push_str(&block);
+                    commit_body_and_event_in(
+                        ctx,
+                        &dir,
+                        &filename,
+                        Some(basis),
+                        contents,
+                        &event,
+                        &[],
+                        cold,
+                    )
+                });
+                if let Err(err) = commit {
                     return if landed.is_empty() {
                         Err(err)
                     } else {
@@ -12844,8 +13095,7 @@ fn correct(
     let _transition = lock_journal_transition(&dir)?;
     let (dir, path, topic) = open_artifact_for_amendment(ctx, filename)?;
     let events = read_events(&dir)?;
-    let body = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let body = read_to_string_nofollow(&path)?;
     if !amend_target_exists(&events, filename, &parsed, Some(&body)) {
         bail!("no {target} on {filename}");
     }
@@ -12888,7 +13138,12 @@ fn correct(
     if let Some(note) = note {
         block.push_str(&format!("\n{note}\n"));
     }
-    append_block(&path, &heading, &block)?;
+    let rendered = block_bytes(&heading, &block);
+    let basis = crate::journal_exchange::body_digest(&body);
+    let mut contents = String::with_capacity(body.len() + rendered.len());
+    contents.push_str(&body);
+    contents.push_str(&rendered);
+    let cold = path.parent() != Some(dir.as_path());
 
     let mut event = JournalEvent::base(ctx, now, &topic, "correction");
     event.file = Some(filename.to_string());
@@ -12898,7 +13153,16 @@ fn correct(
     event.field = Some(field.to_string());
     event.value = Some(value.to_string());
     event.note = note.map(str::to_string);
-    append_event(ctx, &dir, &event)?;
+    commit_body_and_event_in(
+        ctx,
+        &dir,
+        filename,
+        Some(basis),
+        contents,
+        &event,
+        &[],
+        cold,
+    )?;
     println!("{}", path.display());
     Ok(0)
 }
@@ -12939,8 +13203,7 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
     let _transition = lock_journal_transition(&dir)?;
     let (dir, path, topic) = open_artifact_for_amendment(ctx, filename)?;
     let events = read_events(&dir)?;
-    let artifact = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let artifact = read_to_string_nofollow(&path)?;
     if !amend_target_exists(&events, filename, &parsed, Some(&artifact)) {
         bail!("no {target} on {filename}");
     }
@@ -12970,6 +13233,10 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
     event.target = Some(target.to_string());
     event.settlement = settlement;
     event.note = Some(body.trim().to_string());
+    let cold = path.parent() != Some(dir.as_path());
+    let basis = crate::journal_exchange::body_digest(&artifact);
+    let block = block_bytes(&heading, &text);
+    let contents = artifact + &block;
     if events
         .iter()
         .any(|e| e.file == event.file && e.evidence_id == event.target && e.typed_evidence())
@@ -12979,25 +13246,21 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
         }
         let mut history = read_events_strict_in(&dir)?.context("missing evidence history")?;
         check_evidence_keys(&history)?;
-        let basis = crate::journal_exchange::body_digest(&artifact);
-        let block = block_bytes(&heading, &text);
         event.digest = Some(crate::journal_exchange::body_digest(&block));
-        event.storage_at_write = Some(
-            if path.parent() == Some(dir.as_path()) {
-                "hot"
-            } else {
-                "archived"
-            }
-            .into(),
-        );
-        let contents = artifact + &block;
+        event.storage_at_write = Some(if cold { "archived" } else { "hot" }.into());
         history.push(event.clone());
         check_evidence_blocks_in(Some(&dir), &contents, &history, filename)?;
-        commit_body_and_event(ctx, &dir, filename, Some(basis), contents, &event, &[])?;
-    } else {
-        append_block(&path, &heading, &text)?;
-        append_event(ctx, &dir, &event)?;
     }
+    commit_body_and_event_in(
+        ctx,
+        &dir,
+        filename,
+        Some(basis),
+        contents,
+        &event,
+        &[],
+        cold,
+    )?;
     println!("{}", path.display());
     Ok(0)
 }
@@ -15582,6 +15845,9 @@ impl JournalEvent {
                 _ => return false,
             }
         }
+        if self.file.as_deref().is_some_and(has_unsafe_artifact_token) {
+            return false;
+        }
         match self.event.as_str() {
             // A log line carries an outcome only to stand as the no-action
             // disposition of a source item, which needs the item it answers
@@ -15593,7 +15859,7 @@ impl JournalEvent {
                     })
             }
             "handoff-linked" => self.handoff_link.is_some(),
-            "source-attach" => self.file.is_some() && self.source.is_some(),
+            "source-attach" => self.artifact_file() && self.source.is_some(),
             "note"
                 if self
                     .file
@@ -15602,8 +15868,8 @@ impl JournalEvent {
             {
                 milestone::well_formed(self)
             }
-            "note" => self.file.is_some(),
-            "verified" => self.file.is_some(),
+            "note" => self.artifact_file(),
+            "verified" => self.artifact_file(),
             "pinned" => {
                 self.artifact_file()
                     && self.guide.as_deref().is_none_or(valid_topic)
@@ -15614,7 +15880,7 @@ impl JournalEvent {
             "unpinned" => self.artifact_file(),
             "published" => self.artifact_file() && self.url.as_deref().is_some_and(page::valid_url),
             "position" => {
-                self.file.is_some()
+                self.artifact_file()
                     && self
                         .stance
                         .as_deref()
@@ -15656,7 +15922,7 @@ impl JournalEvent {
                     && self.options.is_none()
             }
             "consumed" => {
-                self.file.is_some()
+                self.artifact_file()
                     && (self.milestone.milestone_checkpoint.is_none()
                         || milestone::well_formed(self))
                     && self
@@ -15665,7 +15931,6 @@ impl JournalEvent {
                         .is_some_and(|value| ["done", "superseded", "discarded"].contains(&value))
                     && self.promoted_to_global.as_deref().is_none_or(|file| {
                         self.outcome.as_deref() == Some(ConsumeOutcome::Superseded.as_str())
-                            && !file.contains(['/', '\\'])
                             && parse_artifact_name(file)
                                 .is_some_and(|(_, _, kind)| kind == JournalKind::Memory.as_str())
                     })
@@ -15696,7 +15961,7 @@ impl JournalEvent {
                         .as_deref()
                         .is_none_or(|note| !note.trim().is_empty() && !note.contains(['\n', '\r']))
             }
-            "archived" => self.file.is_some(),
+            "archived" => self.artifact_file(),
             "unarchived" => self.artifact_file(),
             "relocated" => {
                 self.artifact_file()
@@ -15794,7 +16059,7 @@ impl JournalEvent {
             // nothing, and a retraction without a reason withdraws an argument
             // while hiding why it no longer holds.
             "correction" => {
-                self.file.is_some()
+                self.artifact_file()
                     && self
                         .value
                         .as_deref()
@@ -15805,7 +16070,7 @@ impl JournalEvent {
                     }
             }
             "retraction" => {
-                self.file.is_some()
+                self.artifact_file()
                     && self
                         .note
                         .as_deref()
@@ -15878,12 +16143,11 @@ impl JournalEvent {
                 .as_deref()
                 .is_some_and(|value| ["done", "handoff", "abandoned", "expired"].contains(&value)),
             "transition" => {
-                self.file.is_some()
+                self.artifact_file()
                     && self
                         .supersedes
                         .as_deref()
                         .is_some_and(|source| parse_artifact_name(source).is_some())
-                    && parse_artifact_name(self.file.as_deref().unwrap_or_default()).is_some()
                     && self.supersedes.as_deref() != self.file.as_deref()
             }
             "workbench-opened"
@@ -16617,24 +16881,30 @@ fn write_events_locked(
     records: &[JournalEvent],
     _events: &JournalTransitionLock,
 ) -> Result<()> {
-    let basis = event_log_bytes(dir)?;
-    check_event_tail(dir, basis.as_bytes())?;
-    let mut events = basis.clone();
-    for event in records {
-        events.push_str(&serde_json::to_string(event)?);
-        events.push('\n');
-    }
+    writable_event_log(dir)?;
+    let delta = prepare_events_delta(dir, records)?;
     let pending = ExchangeTransaction {
         bodies: Vec::new(),
         body_bases: Some(Vec::new()),
         attachments: Vec::new(),
-        events,
-        events_basis: Some(basis),
+        events: String::new(),
+        events_basis: None,
+        events_delta: Some(delta.clone()),
         receipt: None,
         promotion: None,
     };
-    publish_exchange_file(&exchange_pending_path(dir), &serde_json::to_vec(&pending)?)?;
+    let pending_path = exchange_pending_path(dir);
+    publish_exchange_file(&pending_path, &serde_json::to_vec(&pending)?)?;
     let result = finish_exchange_transaction(dir);
+    if result.is_err()
+        && log_matches_delta_basis(dir, &delta)
+        && pending_path.try_exists().unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(&pending_path);
+        if let Some(parent) = pending_path.parent() {
+            let _ = File::open(parent).and_then(|dir_file| dir_file.sync_all());
+        }
+    }
     forget_projection(dir);
     result
 }
@@ -18489,9 +18759,6 @@ pub fn checkpoint(
             bail!("no checkpoint {target} on {file}");
         }
     }
-    for att in &loaded_attachments {
-        attachments::store_bytes(&context.dir, &att.id, &att.bytes, None, None)?;
-    }
     let checkpoint_id = new_checkpoint_id();
     let ts = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let heading = format!(
@@ -18499,8 +18766,10 @@ pub fn checkpoint(
         owner.actor, owner.harness
     );
     let path = context.dir.join(file);
+    let artifact = read_to_string_nofollow(&path)?;
+    let basis = crate::journal_exchange::body_digest(&artifact);
     let block = block_bytes(&heading, &body);
-    append_block(&path, &heading, &body)?;
+    let contents = artifact + &block;
 
     let mut event = JournalEvent::base(ctx, now, &context.topic, "checkpoint");
     event.file = Some(file.to_string());
@@ -18516,7 +18785,15 @@ pub fn checkpoint(
         .iter()
         .map(attachments::ValidatedAttachment::reference)
         .collect();
-    append_event(ctx, &context.dir, &event)?;
+    commit_body_and_event(
+        ctx,
+        &context.dir,
+        file,
+        Some(basis),
+        contents,
+        &event,
+        &loaded_attachments,
+    )?;
     for att in &loaded_attachments {
         eprintln!(
             "attached: {} ({}, {} bytes)",
@@ -19506,12 +19783,15 @@ fn strip_name_suffix(stem: &str) -> Option<&str> {
         .then_some(head)
 }
 
-pub(crate) fn parse_artifact_name(name: &str) -> Option<(String, String, String)> {
-    if name.contains(['/', '\\', '\0'])
+fn has_unsafe_artifact_token(name: &str) -> bool {
+    name.contains(['/', '\\', '\0'])
         || name.contains(REFERENCE_SEPARATOR)
         || name.contains("..")
         || name.starts_with('.')
-    {
+}
+
+pub(crate) fn parse_artifact_name(name: &str) -> Option<(String, String, String)> {
+    if has_unsafe_artifact_token(name) {
         return None;
     }
     let stem = name.strip_suffix(".md")?;
@@ -28593,35 +28873,6 @@ fn read_to_string_nofollow(path: &Path) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("cannot read {}", path.display()))
 }
 
-fn append_raw_nofollow(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path).map_err(|error| {
-        #[cfg(unix)]
-        if error.raw_os_error() == Some(libc::ELOOP) {
-            return anyhow::anyhow!(
-                "{} is a symbolic link; refusing to follow it",
-                path.display()
-            );
-        }
-        anyhow::Error::new(error).context(format!("cannot open {} for append", path.display()))
-    })?;
-    if !f.metadata()?.is_file() {
-        bail!(
-            "cannot open {} for append: not a regular file",
-            path.display()
-        );
-    }
-    f.write_all(bytes)
-        .with_context(|| format!("cannot append to {}", path.display()))
-}
-
 fn body_digest(path: &Path) -> Result<String> {
     let bytes = read_bytes_nofollow(path)?;
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
@@ -31205,5 +31456,320 @@ mod ownership_regressions {
         assert!(table.contains("`arc/child-1`"));
         assert!(table.contains("+1/-0"));
         assert!(table.contains("| clean |"));
+    }
+}
+
+#[cfg(test)]
+mod durability_and_naming_tests {
+    use super::{
+        apply_events_delta, apply_events_delta_to_path, archive_dir, body_digest, events_digest,
+        exchange_pending_path, forget_projection, lock_journal_events, parse_artifact_name,
+        prepare_events_delta, publish_body_and_events_locked, read_events, EventsDelta,
+        ExchangeTransaction, JournalEvent, JOURNAL_SCHEMA, PROJECTED, STRICT_PROJECTED,
+    };
+    use std::io::{Error, ErrorKind, Write as _};
+    use std::sync::Arc;
+
+    fn sample_event(kind: &str, file: &str) -> JournalEvent {
+        let mut value = serde_json::json!({
+            "schema": JOURNAL_SCHEMA,
+            "topic": "durability",
+            "event": kind,
+            "ts": "2026-01-01T00:00:00Z",
+            "file": file,
+        });
+        match kind {
+            "consumed" => {
+                value["outcome"] = serde_json::json!("done");
+            }
+            "source-attach" => {
+                value["source"] = serde_json::json!({
+                    "intake": "tracker",
+                    "item": "issue-1",
+                });
+            }
+            "correction" => {
+                value["target"] = serde_json::json!("artifact");
+                value["field"] = serde_json::json!("title");
+                value["value"] = serde_json::json!("Updated title");
+            }
+            "retraction" => {
+                value["target"] = serde_json::json!("pos-01abc");
+                value["note"] = serde_json::json!("Withdrawn");
+            }
+            "transition" => {
+                value["supersedes"] = serde_json::json!("20260101T000000Z-old-todo.md");
+            }
+            _ => {}
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn events_delta_rolls_back_partial_write_and_recovers_torn_utf8_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let log_path = dir.join("events.jsonl");
+
+        let first = sample_event("note", "20260101T000000Z-durability-todo.md");
+        let basis_line = format!("{}\n", serde_json::to_string(&first).unwrap());
+        std::fs::write(&log_path, &basis_line).unwrap();
+
+        let mut second = sample_event("log", "20260101T000000Z-durability-todo.md");
+        second.file = None;
+        second.message = Some("prepared \u{1F30D} delta".to_string());
+        let delta = prepare_events_delta(dir, &[second]).unwrap();
+        assert_eq!(delta.basis_len, basis_line.len() as u64);
+        assert_eq!(delta.basis_sha256, events_digest(basis_line.as_bytes()));
+
+        // A simulated mid-write failure writes a partial prefix then errors;
+        // rollback truncates events.jsonl back to basis_len byte-identically.
+        let err = apply_events_delta_to_path(&log_path, &delta, |file, remaining| {
+            let cut = remaining.len() / 2;
+            file.write_all(&remaining[..cut])?;
+            Err(Error::new(ErrorKind::WriteZero, "simulated short write"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot append to"), "{err:#}");
+        assert_eq!(std::fs::read(&log_path).unwrap(), basis_line.as_bytes());
+
+        // A torn crash tail split inside a multi-byte UTF-8 sequence recovers
+        // cleanly without duplicating bytes or failing UTF-8 validation.
+        let earth_pos = delta.appended.find('\u{1F30D}').unwrap();
+        let mut torn = basis_line.as_bytes().to_vec();
+        torn.extend_from_slice(&delta.appended.as_bytes()[..earth_pos + 1]);
+        std::fs::write(&log_path, &torn).unwrap();
+        apply_events_delta(dir, &delta).unwrap();
+
+        let expected = format!("{basis_line}{}", delta.appended);
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), expected);
+
+        // Re-applying the already-committed delta is idempotent.
+        apply_events_delta(dir, &delta).unwrap();
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), expected);
+
+        // An unexpected external edit to the basis is refused without writing.
+        let tampered = EventsDelta {
+            basis_len: delta.basis_len,
+            basis_sha256: events_digest(b"different\n"),
+            appended: delta.appended,
+        };
+        assert!(apply_events_delta(dir, &tampered).is_err());
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn artifact_name_and_event_known_reject_traversal_and_separator_tokens() {
+        let valid = "20260101T000000Z-durability-todo.md";
+        assert!(parse_artifact_name(valid).is_some());
+
+        let unsafe_names = [
+            "../20260101T000000Z-durability-todo.md",
+            "sub/20260101T000000Z-durability-todo.md",
+            "sub\\20260101T000000Z-durability-todo.md",
+            "20260101T000000Z-a..b-todo.md",
+            "other::20260101T000000Z-durability-todo.md",
+            ".20260101T000000Z-durability-todo.md",
+            "20260101T000000Z-durability\0-todo.md",
+        ];
+        for bad in unsafe_names {
+            assert!(
+                parse_artifact_name(bad).is_none(),
+                "parse_artifact_name should reject {bad:?}"
+            );
+            for kind in [
+                "note",
+                "consumed",
+                "archived",
+                "position",
+                "correction",
+                "retraction",
+                "verified",
+                "source-attach",
+                "transition",
+            ] {
+                let event = sample_event(kind, bad);
+                assert!(
+                    !event.artifact_file(),
+                    "artifact_file should reject {bad:?} on {kind}"
+                );
+                assert!(
+                    !event.known(),
+                    "JournalEvent::known should reject {bad:?} on {kind}"
+                );
+            }
+        }
+        for kind in [
+            "note",
+            "consumed",
+            "archived",
+            "position",
+            "correction",
+            "retraction",
+            "verified",
+            "source-attach",
+            "transition",
+        ] {
+            let event = sample_event(kind, valid);
+            assert!(event.artifact_file(), "valid {kind} should pass");
+            assert!(event.known(), "valid {kind} should be known");
+        }
+    }
+
+    #[test]
+    fn unified_body_and_event_commit_publishes_atomically_and_cleans_failed_intents() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let file = "20260101T000000Z-durability-todo.md";
+        let note = sample_event("note", file);
+
+        // Initial creation via EventsDelta.
+        {
+            let events_lock = lock_journal_events(dir).unwrap();
+            publish_body_and_events_locked(
+                dir,
+                file,
+                None,
+                "# Initial\n".to_string(),
+                std::slice::from_ref(&note),
+                Vec::new(),
+                false,
+                &events_lock,
+            )
+            .unwrap();
+        }
+        assert!(!exchange_pending_path(dir).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(file)).unwrap(),
+            "# Initial\n"
+        );
+        assert_eq!(read_events(dir).unwrap().len(), 1);
+
+        // Hot update via EventsDelta with body baseline check.
+        let basis = body_digest(&dir.join(file)).unwrap();
+        let pos = sample_event("position", file);
+        {
+            let events_lock = lock_journal_events(dir).unwrap();
+            publish_body_and_events_locked(
+                dir,
+                file,
+                Some(basis),
+                "# Initial\n\n### Position pos-1\n\nBody.\n".to_string(),
+                std::slice::from_ref(&pos),
+                Vec::new(),
+                false,
+                &events_lock,
+            )
+            .unwrap();
+        }
+        assert!(!exchange_pending_path(dir).exists());
+        assert_eq!(read_events(dir).unwrap().len(), 2);
+
+        // Cold archived update writes into archive_dir while appending to hot events.jsonl.
+        let cold_dir = archive_dir(dir);
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        let cold_file = "20260102T000000Z-durability-discussion.md";
+        std::fs::write(cold_dir.join(cold_file), "# Archived\n").unwrap();
+        let cold_basis = body_digest(&cold_dir.join(cold_file)).unwrap();
+        let correction = sample_event("correction", cold_file);
+        {
+            let events_lock = lock_journal_events(dir).unwrap();
+            publish_body_and_events_locked(
+                dir,
+                cold_file,
+                Some(cold_basis),
+                "# Archived\n\n### Correction cor-1\n".to_string(),
+                std::slice::from_ref(&correction),
+                Vec::new(),
+                true,
+                &events_lock,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(cold_dir.join(cold_file)).unwrap(),
+            "# Archived\n\n### Correction cor-1\n"
+        );
+        assert!(!dir.join(cold_file).exists());
+        assert_eq!(read_events(dir).unwrap().len(), 3);
+
+        // A failing write against an unwritable event log leaves no orphan body
+        // and no stranded pending transaction.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orphan = "20260103T000000Z-durability-todo.md";
+            let orphan_event = sample_event("note", orphan);
+            let log_path = dir.join("events.jsonl");
+            let perms = std::fs::metadata(&log_path).unwrap().permissions();
+            std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let err = {
+                let events_lock = lock_journal_events(dir).unwrap();
+                publish_body_and_events_locked(
+                    dir,
+                    orphan,
+                    None,
+                    "# Should not land\n".to_string(),
+                    std::slice::from_ref(&orphan_event),
+                    Vec::new(),
+                    false,
+                    &events_lock,
+                )
+            };
+            std::fs::set_permissions(&log_path, perms).unwrap();
+            assert!(err.is_err());
+            assert!(!dir.join(orphan).exists());
+            assert!(!exchange_pending_path(dir).exists());
+            assert_eq!(read_events(dir).unwrap().len(), 3);
+        }
+
+        // Verify ExchangeTransaction::staged_events covers both delta and legacy forms.
+        let delta_tx = ExchangeTransaction {
+            bodies: Vec::new(),
+            body_bases: Some(Vec::new()),
+            attachments: Vec::new(),
+            events: String::new(),
+            events_basis: None,
+            events_delta: Some(EventsDelta {
+                basis_len: 0,
+                basis_sha256: events_digest(b""),
+                appended: "{\"event\":\"log\"}\n".to_string(),
+            }),
+            receipt: None,
+            promotion: None,
+        };
+        assert_eq!(delta_tx.staged_events(), "{\"event\":\"log\"}\n");
+    }
+
+    #[test]
+    fn forget_projection_clears_both_projected_and_strict_projected_caches() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| root.path().to_path_buf());
+        PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Arc::new(Vec::new()));
+        STRICT_PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Some(Arc::new(Vec::new())));
+
+        forget_projection(root.path());
+
+        assert!(!PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key));
+        assert!(!STRICT_PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key));
     }
 }

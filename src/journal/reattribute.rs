@@ -347,6 +347,8 @@ pub(super) fn reattribute(
     let staging = dir.join(REPAIR_STAGING_DIR);
     replace_file(&backup, &original, &staging)?;
     replace_file(&path, rewritten.as_bytes(), &staging)?;
+    forget_projection(&dir);
+    crate::feed::journal_written(&dir);
     println!(
         "repaired: {filename}; previous bytes at {}",
         backup.display()
