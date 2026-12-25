@@ -2,6 +2,7 @@ use super::{ensure_append_allowed, locked_state, parse_duration, write_atomicall
 use crate::changelog_render;
 use crate::gitio;
 use crate::model::{Closure, Payload};
+use crate::perf::Counted;
 use crate::state::{ChangeState, ChangelogEntry};
 use crate::ExecutionRole;
 use anyhow::{bail, Context, Result};
@@ -209,8 +210,8 @@ pub fn changelog(
     let store = ctx.store()?;
     let boundary = match since {
         Some(revision) => Some(gitio::rev_parse(&ctx.cwd, &revision)?),
-        None => gitio::latest_tag(&ctx.cwd)?
-            .map(|tag| gitio::rev_parse(&ctx.cwd, &tag))
+        None => latest_release_tag(&ctx.cwd)?
+            .map(|tag| gitio::rev_parse(&ctx.cwd, &format!("refs/tags/{tag}")))
             .transpose()?,
     };
     let states = if write {
@@ -291,6 +292,52 @@ enum WriteOutcome {
     Unrecorded(Vec<String>),
 }
 
+/// Whether `tag` names a release tag rather than a checkpoint (`checkpoint/*`)
+/// or other non-release tag. Release tags carry no `/` namespace and begin
+/// with a version digit (optionally preceded by `v`).
+fn is_release_tag(tag: &str) -> bool {
+    if tag.contains('/') {
+        return false;
+    }
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+/// Resolve the latest release tag reachable from `HEAD`, ignoring
+/// `checkpoint/*` and other non-release tags so checkpoints never hide
+/// unreleased changes.
+fn latest_release_tag(cwd: &Path) -> Result<Option<String>> {
+    let Some(latest) = gitio::latest_tag(cwd)? else {
+        return Ok(None);
+    };
+    if is_release_tag(&latest) {
+        return Ok(Some(latest));
+    }
+    let output = gitio::git_command_for(cwd)
+        .args([
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--match",
+            "v[0-9]*",
+            "--match",
+            "[0-9]*",
+            "--exclude",
+            "checkpoint/*",
+            "--exclude",
+            "*/*",
+        ])
+        .current_dir(cwd)
+        .counted_output()
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    if output.status.success() {
+        let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!tag.is_empty()).then_some(tag))
+    } else {
+        Ok(None)
+    }
+}
+
 fn projected_entry<'a>(
     cwd: &Path,
     state: &'a ChangeState,
@@ -301,19 +348,25 @@ fn projected_entry<'a>(
         return None;
     }
     let integrated_commit = closure.integrated_commit.as_deref()?;
+    let entry = state.changelog_entry()?;
     if let Some(boundary) = boundary {
-        match gitio::is_ancestor(cwd, integrated_commit, boundary) {
-            Ok(true) => return None,
-            Ok(false) => {}
+        match gitio::ancestry(cwd, integrated_commit, boundary) {
+            Ok(gitio::Ancestry::Ancestor) => return None,
+            Ok(gitio::Ancestry::NotAncestor) => {}
+            Ok(gitio::Ancestry::Unanswered(reason)) => {
+                eprintln!(
+                    "warning: skipping changelog entry for {} ({}): {reason}",
+                    state.slug, state.change_id
+                );
+                return None;
+            }
             Err(error) => return Some(Err(error)),
         }
     }
-    state.changelog_entry().map(|entry| {
-        Ok((
-            closure.event_id.clone(),
-            projected_state_entry(state, entry),
-        ))
-    })
+    Some(Ok((
+        closure.event_id.clone(),
+        projected_state_entry(state, entry),
+    )))
 }
 
 fn projected_state_entry<'a>(
@@ -1958,5 +2011,137 @@ mod tests {
         let mut rendered = String::new();
         render_category(&mut rendered, "Added", entries.iter(), false);
         assert_eq!(rendered, "\n### Added\n\n- first entry\n\n- second entry\n");
+    }
+
+    fn init_git_repo(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "Tester"],
+            &["config", "user.email", "tester@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "tag.gpgsign", "false"],
+        ] {
+            crate::gitio::git(&root, args).unwrap();
+        }
+        root
+    }
+
+    fn empty_commit(root: &std::path::Path, message: &str) -> String {
+        crate::gitio::git(root, &["commit", "-q", "--allow-empty", "-m", message]).unwrap();
+        crate::gitio::head(root).unwrap()
+    }
+
+    fn integrated_state_with_entry(
+        change_id: &str,
+        slug: &str,
+        integrated_commit: &str,
+        body: &str,
+    ) -> crate::state::ChangeState {
+        let opened: crate::model::Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01test00000000000000000001",
+            "repository_id": "repo",
+            "change_id": change_id,
+            "actor": "tester",
+            "created_at": "2026-10-01T00:00:00Z",
+            "event_type": "change-opened",
+            "slug": slug,
+            "title": slug,
+            "profile": "default",
+            "branch": format!("arc/{slug}"),
+            "target_branch": "master",
+            "base": integrated_commit,
+        }))
+        .unwrap();
+        let entry: crate::model::Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01test00000000000000000002",
+            "repository_id": "repo",
+            "change_id": change_id,
+            "actor": "tester",
+            "created_at": "2026-10-01T00:01:00Z",
+            "event_type": "changelog-recorded",
+            "category": "fixed",
+            "body": body,
+        }))
+        .unwrap();
+        let integrated: crate::model::Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01test00000000000000000003",
+            "repository_id": "repo",
+            "change_id": change_id,
+            "actor": "tester",
+            "created_at": "2026-10-01T00:02:00Z",
+            "event_type": "change-integrated",
+            "integrated_commit": integrated_commit,
+            "source_patchset_id": "ps-01",
+            "source_head": integrated_commit,
+            "target_branch": "master",
+            "target_before": integrated_commit,
+        }))
+        .unwrap();
+        crate::state::reduce(&[opened, entry, integrated]).unwrap()
+    }
+
+    #[test]
+    fn latest_release_tag_excludes_checkpoint_and_non_release_tags() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = init_git_repo(&tmp);
+        empty_commit(&root, "first");
+
+        // A checkpoint tag alone is never treated as a release boundary.
+        crate::gitio::git(&root, &["tag", "-a", "-m", "cp", "checkpoint/only"]).unwrap();
+        assert_eq!(super::latest_release_tag(&root).unwrap(), None);
+
+        // Tag a release on the first commit, advance, and add checkpoint and
+        // non-release tags on the newer commit; the boundary stays at v0.1.0.
+        crate::gitio::git(&root, &["tag", "v0.1.0"]).unwrap();
+        empty_commit(&root, "second");
+        crate::gitio::git(&root, &["tag", "-a", "-m", "rc", "checkpoint/rc1"]).unwrap();
+        crate::gitio::git(&root, &["tag", "wip"]).unwrap();
+        crate::gitio::git(&root, &["tag", "notes/save"]).unwrap();
+        assert_eq!(
+            super::latest_release_tag(&root).unwrap().as_deref(),
+            Some("v0.1.0")
+        );
+
+        // CalVer tags without a `v` prefix are recognized, and a checkpoint
+        // tag containing a version-like suffix is still excluded.
+        crate::gitio::git(&root, &["tag", "2026.12.25"]).unwrap();
+        empty_commit(&root, "third");
+        crate::gitio::git(&root, &["tag", "-a", "-m", "cp", "checkpoint/v2"]).unwrap();
+        assert_eq!(
+            super::latest_release_tag(&root).unwrap().as_deref(),
+            Some("2026.12.25")
+        );
+    }
+
+    #[test]
+    fn projected_entry_skips_missing_commits_without_aborting_or_misclassifying() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = init_git_repo(&tmp);
+        let released_commit = empty_commit(&root, "released");
+        let unreleased_commit = empty_commit(&root, "unreleased");
+        let missing_commit = "1111111111111111111111111111111111111111";
+
+        let released =
+            integrated_state_with_entry("chg-rel", "released", &released_commit, "old fix");
+        let unreleased =
+            integrated_state_with_entry("chg-new", "unreleased", &unreleased_commit, "new fix");
+        let missing =
+            integrated_state_with_entry("chg-miss", "missing", missing_commit, "pruned fix");
+
+        assert!(super::projected_entry(&root, &released, Some(&released_commit)).is_none());
+        let (_, projected) = super::projected_entry(&root, &unreleased, Some(&released_commit))
+            .expect("unreleased change projects")
+            .expect("unreleased change does not error");
+        assert_eq!(projected.change, "unreleased");
+        assert_eq!(projected.body, "new fix");
+
+        // A missing commit must neither abort projection nor be emitted as
+        // unreleased.
+        assert!(super::projected_entry(&root, &missing, Some(&released_commit)).is_none());
     }
 }

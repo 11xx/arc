@@ -1218,15 +1218,25 @@ fn format_rate(rate: &Rate) -> String {
     }
 }
 
-fn by_model(store: &Store, change_ids: &[String], json: bool, window: &StatsWindow) -> Result<()> {
+fn load_by_model_changes(
+    store: &Store,
+    change_ids: &[String],
+) -> Result<Vec<(String, ChangeState, Vec<Event>)>> {
     let read = store.read()?;
     read.rewrites()?;
     let mut loaded = Vec::with_capacity(change_ids.len());
     for change_id in change_ids {
-        let events = read.events(change_id)?;
-        let state = read.project(&events)?;
+        let raw_events = read.events(change_id)?;
+        let state = read.project(&raw_events)?;
+        let events =
+            crate::landing::with_derived(&raw_events, read.landings()?.derived_events(change_id));
         loaded.push((change_id.clone(), state, events));
     }
+    Ok(loaded)
+}
+
+fn by_model(store: &Store, change_ids: &[String], json: bool, window: &StatsWindow) -> Result<()> {
+    let loaded = load_by_model_changes(store, change_ids)?;
 
     let models = summarize_by_model_windowed(&loaded, window);
 
@@ -2823,24 +2833,8 @@ pub fn stats(ctx: &Ctx, selection: StatsSelection, json: bool, view: StatsView) 
         }
     };
 
-    let mut changes = Vec::new();
-    // Per-gate run durations across the selection, for aggregate percentiles.
-    let mut gate_runs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    let read = store.read()?;
-    read.rewrites()?;
-    for change_id in change_ids {
-        let events = read.events(&change_id)?;
-        if window.is_active() && !events.iter().any(|event| window.contains(event.created_at)) {
-            continue;
-        }
-        let mut state = read.project(&events)?;
-        crate::replica::localize_change(&store.repository_id, &events, &mut state);
-        let events = read.events_with_landings(&change_id)?;
-        for (gate, seconds) in observed_gate_runs(&events) {
-            gate_runs.entry(gate).or_default().push(seconds);
-        }
-        changes.push(change_stats(&events, &state, Some(&ctx.cwd)));
-    }
+    let (changes, gate_runs) =
+        collect_windowed_changes(&store, &change_ids, &window, Some(&ctx.cwd))?;
 
     let aggregate = aggregate_stats(&changes, &gate_runs);
     if json {
@@ -2857,6 +2851,36 @@ pub fn stats(ctx: &Ctx, selection: StatsSelection, json: bool, view: StatsView) 
         print_table(&changes, &aggregate);
     }
     Ok(())
+}
+
+type WindowedChanges = (Vec<ChangeStats>, BTreeMap<String, Vec<u64>>);
+
+fn collect_windowed_changes(
+    store: &Store,
+    change_ids: &[String],
+    window: &StatsWindow,
+    cwd: Option<&Path>,
+) -> Result<WindowedChanges> {
+    let mut changes = Vec::new();
+    // Per-gate run durations across the selection, for aggregate percentiles.
+    let mut gate_runs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let read = store.read()?;
+    read.rewrites()?;
+    for change_id in change_ids {
+        let raw_events = read.events(change_id)?;
+        let events =
+            crate::landing::with_derived(&raw_events, read.landings()?.derived_events(change_id));
+        if window.is_active() && !events.iter().any(|event| window.contains(event.created_at)) {
+            continue;
+        }
+        let mut state = read.project(&raw_events)?;
+        crate::replica::localize_change(&store.repository_id, &raw_events, &mut state);
+        for (gate, seconds) in observed_gate_runs(&events) {
+            gate_runs.entry(gate).or_default().push(seconds);
+        }
+        changes.push(change_stats(&events, &state, cwd));
+    }
+    Ok((changes, gate_runs))
 }
 
 fn change_stats(events: &[Event], state: &ChangeState, cwd: Option<&Path>) -> ChangeStats {
@@ -5540,5 +5564,137 @@ mod tests {
             "coordinate"
         );
         assert_eq!(by_id["claude:claude-opus-5-5#high"].patchsets, 1);
+    }
+
+    #[test]
+    fn atomic_landing_closures_appear_in_windowed_changes_and_by_model() {
+        use crate::store::LocalEvent;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::for_tests(&tmp.path().join("store"));
+        let change_id = "chg-atomic-land".to_string();
+
+        let mut opened = LocalEvent::draft(
+            serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "",
+                "repository_id": "repo",
+                "change_id": change_id,
+                "actor": "author",
+                "harness": "codex",
+                "model": "gpt-5#high",
+                "created_at": "2026-10-01T10:00:00Z",
+                "event_type": "change-opened",
+                "slug": "atomic-landed",
+                "title": "Atomic landed change",
+                "profile": "default",
+                "branch": "arc/atomic-landed",
+                "target_branch": "master",
+                "base": "1111111111111111111111111111111111111111",
+            }))
+            .unwrap(),
+        );
+        store.append_local_event(&mut opened).unwrap();
+
+        let mut patchset = LocalEvent::draft(
+            serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "",
+                "repository_id": "repo",
+                "change_id": change_id,
+                "actor": "author",
+                "harness": "codex",
+                "model": "gpt-5#high",
+                "created_at": "2026-10-01T11:00:00Z",
+                "event_type": "patchset-added",
+                "patchset_id": "ps-01",
+                "head": "2222222222222222222222222222222222222222",
+                "base": "1111111111111111111111111111111111111111",
+            }))
+            .unwrap(),
+        );
+        store.append_local_event(&mut patchset).unwrap();
+
+        let mut landing = LocalEvent::draft(
+            serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "",
+                "repository_id": "repo",
+                "change_id": Store::REPOSITORY_SCOPE,
+                "actor": "integrator",
+                "harness": "claude",
+                "model": "claude-opus-5-5#high",
+                "created_at": "2026-10-05T12:00:00Z",
+                "event_type": "landing-completed",
+                "attempt": "attempt-1",
+                "target_branch": "master",
+                "target_before": "1111111111111111111111111111111111111111",
+                "target_after": "4444444444444444444444444444444444444444",
+                "tree": "3333333333333333333333333333333333333333",
+                "gate_evidence": {},
+                "members": [{
+                    "change_id": change_id,
+                    "closure_event_id": "09zlanded00000000000000001",
+                    "source_patchset_id": "ps-01",
+                    "source_head": "2222222222222222222222222222222222222222",
+                    "range_base": "1111111111111111111111111111111111111111",
+                    "integrated_commit": "4444444444444444444444444444444444444444",
+                    "authorization": {
+                        "gate_evidence": {},
+                        "prerequisites": [],
+                        "blocking_findings": [],
+                        "holds": [],
+                        "gates": {},
+                        "policy": {
+                            "forbid_self_approval": true,
+                            "require_declared_actor": false,
+                            "provenance_git_identity": "warn"
+                        }
+                    }
+                }]
+            }))
+            .unwrap(),
+        );
+        store.append_local_repository_event(&mut landing).unwrap();
+
+        let window =
+            StatsWindow::parse(Some("2026-10-05T00:00:00Z"), Some("2026-10-06T00:00:00Z")).unwrap();
+        let ids = vec![change_id];
+
+        // Windowed `arc stats` must include the change whose atomic landing
+        // fell inside the window even though all change-local events predate it.
+        let (changes, _) = collect_windowed_changes(&store, &ids, &window, None).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].slug, "atomic-landed");
+        assert_eq!(changes[0].state, "closed");
+        assert_eq!(changes[0].wall_time_seconds, Some(4 * 86_400 + 7_200));
+
+        // Both windowed and unwindowed `by_model` must credit the atomic
+        // landing's integrator via the derived ChangeIntegrated event.
+        let loaded = load_by_model_changes(&store, &ids).unwrap();
+        let windowed_rows = summarize_by_model_windowed(&loaded, &window);
+        let windowed_by_id: BTreeMap<&str, &ModelStats> = windowed_rows
+            .iter()
+            .map(|row| (row.identity.as_str(), row))
+            .collect();
+        let integrator = windowed_by_id
+            .get("claude:claude-opus-5-5#high")
+            .expect("atomic landing integrator must appear in windowed by_model");
+        assert_eq!(integrator.changes, 1);
+        assert_eq!(integrator.changes_by_state.integrated, 1);
+        assert!(!windowed_by_id.contains_key("codex:gpt-5#high"));
+
+        let all_rows = summarize_by_model(&loaded);
+        let all_by_id: BTreeMap<&str, &ModelStats> = all_rows
+            .iter()
+            .map(|row| (row.identity.as_str(), row))
+            .collect();
+        assert_eq!(all_by_id["codex:gpt-5#high"].changes_by_state.integrated, 1);
+        assert_eq!(
+            all_by_id["claude:claude-opus-5-5#high"]
+                .changes_by_state
+                .integrated,
+            1
+        );
     }
 }

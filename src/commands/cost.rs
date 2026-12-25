@@ -312,27 +312,40 @@ impl SessionLiveness {
     /// The ledger is the stronger evidence for an executor: a session whose
     /// every bound dispatch has a recorded run end has ended, and one whose
     /// dispatch has none is still running. An agent-status listing makes it
-    /// live either way. When unreadable ledger records could hold the
-    /// missing end, only a listing qualifies the figure.
-    fn executor(measured: &Measured, fresh: Liveness, spans: &[Span], ledger: bool) -> Self {
+    /// live either way. When unreadable repository or import records could
+    /// hold a missing run end, liveness falls back to agent-status and
+    /// retained-ended evidence rather than treating an unverified run as final.
+    fn executor(
+        measured: &Measured,
+        fresh: Liveness,
+        spans: &[Span],
+        repository_complete: bool,
+    ) -> Self {
         let open: Vec<&str> = spans
             .iter()
             .filter(|span| span.ended_at.is_none())
             .map(|span| span.dispatch_event_id.as_str())
             .collect();
         let last_end = spans.iter().filter_map(|span| span.ended_at).max();
-        let retained_after_end = measured.retained_liveness.as_deref() == Some("ended")
+        let retained_ended = measured.retained_liveness.as_deref() == Some("ended");
+        let retained_after_end = retained_ended
             || measured
                 .retained_at
                 .zip(last_end)
                 .is_some_and(|(at, end)| at >= end);
         let incomplete = match (fresh, &measured.source) {
             (Liveness::Live, _) => Some(EXECUTOR_LIVE.to_string()),
-            _ if !open.is_empty() && ledger => Some(format!(
+            _ if !open.is_empty() && repository_complete => Some(format!(
                 "executor dispatch {} has no recorded run end: measured as of its read frontier",
                 open.join(", ")
             )),
-            _ if !open.is_empty() => None,
+            (Liveness::Ended, Source::Fresh) if !open.is_empty() => None,
+            _ if !open.is_empty() && retained_ended => None,
+            (Liveness::Ended, _) if !open.is_empty() => Some(RETAINED_BEFORE_END.to_string()),
+            (Liveness::Unknown(reason), _) if !open.is_empty() => Some(format!(
+                "executor dispatch {} has no readable run end and session liveness is unknown ({reason}): measured as of its read frontier",
+                open.join(", ")
+            )),
             (_, Source::Fresh) => None,
             _ if retained_after_end => None,
             _ => Some(RETAINED_BEFORE_RUN_END.to_string()),
@@ -737,16 +750,18 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
     }
     .found;
     let store = ctx.store()?;
-    let mut read = CostRead::new(&store);
-    let events = read.events(Store::REPOSITORY_SCOPE);
-    let subjects = Subjects::read(&mut read, &events, backends);
-    let mut selection = select_query(ctx, &mut read, query, &events, &subjects)?;
-    qualify_ledger(&mut selection, &read.gaps);
-    let assigned = assign(ctx, &mut selection, &events);
+    let mut owned_snapshot = None;
+    let ledger_snapshot =
+        backends.ledger_snapshot(&store, !query.tags.is_empty(), &mut owned_snapshot);
+    let events: &[Event] = &ledger_snapshot.repository;
+    let subjects = &ledger_snapshot.subjects;
+    let mut selection = select_query(ctx, ledger_snapshot, query)?;
+    qualify_ledger(&mut selection, &ledger_snapshot.gaps);
+    let assigned = assign(ctx, &mut selection, events);
     if !selection.readable && assigned.runs.is_empty() && assigned.sessions.is_empty() {
         bail!("cost target has no readable metadata");
     }
-    let ledger = read_ledger(&mut read, &selection, &events, &assigned, &subjects);
+    let ledger = read_ledger(ledger_snapshot, &selection, &assigned);
     let Assigned {
         runs,
         sessions,
@@ -784,12 +799,11 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
                 )
             })
     };
-    let snapshot = std::cell::OnceCell::new();
     let mut sessions: Vec<SessionRow> = sessions
         .into_iter()
         .map(|((harness, session), (spans, membership))| {
             let mut measured = measure(
-                &events,
+                events,
                 &harness,
                 &session,
                 fresh_read(&harness, &session),
@@ -797,9 +811,9 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
             );
             let liveness = SessionLiveness::executor(
                 &measured,
-                snapshot.get_or_init(Snapshot::read).of(&harness, &session),
+                ledger_snapshot.liveness().of(&harness, &session),
                 &spans,
-                ledger.complete,
+                ledger.repository_complete,
             );
             if let Some(facts) = measured.facts.as_mut() {
                 facts.incomplete.extend(liveness.incomplete.clone());
@@ -840,10 +854,10 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
         } else {
             fresh_read(harness, session)
         };
-        let mut measured = measure(&events, harness, session, fresh, query.idle_ms());
+        let mut measured = measure(events, harness, session, fresh, query.idle_ms());
         let liveness = SessionLiveness::participant(
             &measured,
-            snapshot.get_or_init(Snapshot::read).of(harness, session),
+            ledger_snapshot.liveness().of(harness, session),
         );
         match (measured.facts.as_mut(), &measured.source) {
             (Some(facts), _) => facts.incomplete.extend(liveness.incomplete.clone()),
@@ -900,7 +914,7 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
     }
     let outside = outside_sessions(&ledger, &sessions, &unmeasured);
     let evidence = evidence::collect(&sessions, &ledger, &outside);
-    selection.ledger_gaps = read.gaps;
+    selection.ledger_gaps = ledger_snapshot.gaps.clone();
     let mut children = read_all(
         backends,
         unbound_spawned(&sessions, &bound),
@@ -911,7 +925,7 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
         price(facts, prices.table());
     }
     let unmeasured_host_delegates =
-        collect_unmeasured_t3_delegates(&store, &selection, &events, &bound, &ledger, &sessions);
+        collect_unmeasured_t3_delegates(&store, &selection, events, &bound, &ledger, &sessions);
     Ok(Assembled {
         selection,
         runs,
@@ -1490,17 +1504,17 @@ fn separate_family_parents(
 pub fn retain_cost(ctx: &Ctx, target: &str) -> Result<()> {
     let store = ctx.store()?;
     let mut read = CostRead::new(&store);
-    let events = read.events(Store::REPOSITORY_SCOPE);
     let backends = Backends::default();
-    let subjects = Subjects::read(&mut read, &events, &backends);
-    let mut selection = select(ctx, &mut read, target, &events)?;
-    qualify_ledger(&mut selection, &read.gaps);
-    let assigned = assign(ctx, &mut selection, &events);
+    let ledger_snapshot = LedgerSnapshot::from_read(&mut read, &store, &backends, false);
+    let subjects = &ledger_snapshot.subjects;
+    let mut selection = select(ctx, &ledger_snapshot, target)?;
+    qualify_ledger(&mut selection, &ledger_snapshot.gaps);
+    let assigned = assign(ctx, &mut selection, &ledger_snapshot.repository);
     if !selection.readable && assigned.runs.is_empty() && assigned.sessions.is_empty() {
         bail!("cost target has no readable metadata");
     }
-    let ledger = read_ledger(&mut read, &selection, &events, &assigned, &subjects);
-    print_read_gaps(&selection.gaps, &read.gaps);
+    let ledger = read_ledger(&ledger_snapshot, &selection, &assigned);
+    print_read_gaps(&selection.gaps, &ledger_snapshot.gaps);
     let plans = span_plans(&assigned.sessions, &ledger);
     let mut keys: BTreeSet<(String, String)> = assigned.sessions.into_keys().collect();
     keys.extend(ledger.participants().map(|(key, _)| key.clone()));
@@ -1510,7 +1524,7 @@ pub fn retain_cost(ctx: &Ctx, target: &str) -> Result<()> {
     }
     // Read every source before taking the ledger lock: a recording can be
     // large, and other writers wait on the lock.
-    let snapshot = Snapshot::read();
+    let snapshot = ledger_snapshot.liveness();
     let (unlocated, keys): (BTreeSet<_>, BTreeSet<_>) = keys
         .into_iter()
         .partition(|key| subjects.unlocated.contains(key));
@@ -1614,21 +1628,28 @@ fn selection_gap(gaps: &mut Vec<Value>, record: &str, reason: &str, keys: &[Work
     gaps.push(json!({"record": record, "reason": reason, "work": keys.iter().map(WorkKey::label).collect::<Vec<_>>()}));
 }
 
+/// Whether a ledger read gap lies in repository scope or an import batch,
+/// where repository-scoped records such as `run-dispatched`, `run-bound`, and
+/// `run-ended` live.
+fn is_repository_gap(gap: &Value) -> bool {
+    gap["record"].as_str().is_some_and(|record| {
+        record == Store::REPOSITORY_SCOPE
+            || record.starts_with(&format!("{}:", Store::REPOSITORY_SCOPE))
+            || record == "import"
+            || record.starts_with("import:")
+    })
+}
+
 fn qualify_ledger(selection: &mut Selection, gaps: &[Value]) {
     let keys: Vec<_> = selection
         .items
         .iter()
         .map(|item| item.key.clone())
         .collect();
-    for gap in gaps.iter().filter(|gap| {
-        gap["assignment"] != false
-            && gap["record"].as_str().is_some_and(|record| {
-                record == Store::REPOSITORY_SCOPE
-                    || record.starts_with(&format!("{}:", Store::REPOSITORY_SCOPE))
-                    || record == "import"
-                    || record.starts_with("import:")
-            })
-    }) {
+    for gap in gaps
+        .iter()
+        .filter(|gap| gap["assignment"] != false && is_repository_gap(gap))
+    {
         selection_gap(
             &mut selection.gaps,
             gap["record"].as_str().unwrap_or("ledger"),
@@ -1770,14 +1791,13 @@ fn footprint_key(raw: &str) -> Result<(String, String)> {
 /// explicit targets first, then the changes and journal items the selectors
 /// add. A change whose state cannot be read for a tag is a selection gap.
 fn range_targets(
-    read: &mut CostRead<'_>,
+    snapshot: &LedgerSnapshot,
     query: &CostQuery,
-    events: &[Event],
-    subjects: &Subjects,
     gaps: &mut Vec<Value>,
 ) -> Result<Vec<String>> {
+    let events = &snapshot.repository;
+    let subjects = &snapshot.subjects;
     let mut targets: Vec<String> = query.targets.clone();
-    let ids = read.change_ids();
     let in_window = |at: &chrono::DateTime<chrono::Utc>| {
         query.since.is_none_or(|since| *at >= since) && query.until.is_none_or(|until| *at <= until)
     };
@@ -1832,16 +1852,17 @@ fn range_targets(
         }
     }
     // Only tag selection needs change replay. A failed map leaves tags unknown.
-    let rewrites = (!query.tags.is_empty()).then(|| read.rewrites(events));
+    let rewrites = (!query.tags.is_empty()).then_some(snapshot.rewrites.as_ref());
     // A landing acts on each member it closes, at the time it completed.
-    let landings = crate::landing::Landings::from_events(events);
-    for id in &ids {
+    for id in &snapshot.change_ids {
         let change_events =
-            crate::landing::with_derived(&read.events(id), landings.derived_events(id));
-        let tagged = rewrites.as_ref().is_some_and(|rewrites| {
-            let projected = rewrites.as_ref().ok().and_then(|map| {
-                crate::state::reduce_with_repository(&change_events, map, events).ok()
-            });
+            crate::landing::with_derived(snapshot.events(id), snapshot.landings.derived_events(id));
+        let tagged = rewrites.is_some_and(|rewrites| {
+            let projected = rewrites
+                .and_then(|res| res.as_ref().ok())
+                .and_then(|map| {
+                    crate::state::reduce_with_repository(&change_events, map, events).ok()
+                });
             match projected {
                 Some(state) => query.tags.iter().all(|tag| state.tags.contains(tag)),
                 None => {
@@ -1868,18 +1889,12 @@ fn range_targets(
 
 /// The union of every target's selection: each work item once, every gap,
 /// and the selectors that named them.
-fn select_query(
-    ctx: &Ctx,
-    read: &mut CostRead<'_>,
-    query: &CostQuery,
-    events: &[Event],
-    subjects: &Subjects,
-) -> Result<Selection> {
+fn select_query(ctx: &Ctx, snapshot: &LedgerSnapshot, query: &CostQuery) -> Result<Selection> {
     if !query.ranged() {
-        return select(ctx, read, &query.targets[0], events);
+        return select(ctx, snapshot, &query.targets[0]);
     }
     let mut gaps = Vec::new();
-    let targets = range_targets(read, query, events, subjects, &mut gaps)?;
+    let targets = range_targets(snapshot, query, &mut gaps)?;
     if targets.is_empty() {
         bail!("the cost range selects no work");
     }
@@ -1887,7 +1902,7 @@ fn select_query(
     let mut named = Vec::new();
     let mut readable = false;
     for target in &targets {
-        let selection = select(ctx, read, target, events)?;
+        let selection = select(ctx, snapshot, target)?;
         readable |= selection.readable;
         named.push(selection.target);
         for gap in selection.gaps {
@@ -1922,16 +1937,16 @@ fn select_query(
 
 /// A change selects itself and its source artifact; an artifact selects its
 /// transition lineage and changes begun from it. A citation selects nothing.
-fn select(ctx: &Ctx, read: &mut CostRead<'_>, target: &str, events: &[Event]) -> Result<Selection> {
+fn select(ctx: &Ctx, snapshot: &LedgerSnapshot, target: &str) -> Result<Selection> {
     let mut gaps = Vec::new();
     if looks_like_journal(target) {
         let item = selected_journal(ctx, target, &mut gaps);
         let journal = item.key.clone();
         let lineage = item.lineage.clone();
         let mut items = vec![item];
-        for change_id in read.change_ids() {
-            let change_events = read.events(&change_id);
-            match opened_reference(&change_events) {
+        for change_id in &snapshot.change_ids {
+            let change_events = snapshot.events(change_id);
+            match opened_reference(change_events) {
                 Some(Some(reference)) if possible_journal(&items[0], &reference) => {
                     match artifact_identity(ctx, &reference) {
                         Ok(identity) if items[0].journal_members.contains(&identity) => {
@@ -1946,7 +1961,7 @@ fn select(ctx: &Ctx, read: &mut CostRead<'_>, target: &str, events: &[Event]) ->
                         Ok(_) if items[0].complete => {}
                         _ => selection_gap(
                             &mut gaps,
-                            &change_id,
+                            change_id,
                             "change journal membership unavailable",
                             std::slice::from_ref(&journal),
                         ),
@@ -1954,7 +1969,7 @@ fn select(ctx: &Ctx, read: &mut CostRead<'_>, target: &str, events: &[Event]) ->
                 }
                 None => selection_gap(
                     &mut gaps,
-                    &change_id,
+                    change_id,
                     "change opening unreadable",
                     std::slice::from_ref(&journal),
                 ),
@@ -1969,7 +1984,7 @@ fn select(ctx: &Ctx, read: &mut CostRead<'_>, target: &str, events: &[Event]) ->
             readable: crate::journal::artifact_digest(ctx, target).is_ok(),
         });
     }
-    let ids = read.change_ids();
+    let ids = &snapshot.change_ids;
     let matches: Vec<&String> = ids
         .iter()
         .filter(|id| id.as_str() == target || id.starts_with(target))
@@ -1980,7 +1995,7 @@ fn select(ctx: &Ctx, read: &mut CostRead<'_>, target: &str, events: &[Event]) ->
         matches[0].clone()
     } else if matches.len() > 1 {
         bail!("cost target matches multiple changes");
-    } else if rounds(events)
+    } else if rounds(&snapshot.repository)
         .iter()
         .any(|round| matches!(&round.subject, Some(RunSubject::Change { id }) if id == target))
     {
@@ -1990,7 +2005,7 @@ fn select(ctx: &Ctx, read: &mut CostRead<'_>, target: &str, events: &[Event]) ->
     };
     let held = ids.contains(&change_id);
     let reference = held
-        .then(|| opened_reference(&read.events(&change_id)))
+        .then(|| opened_reference(snapshot.events(&change_id)))
         .flatten();
     let mut items = vec![WorkItem {
         key: WorkKey::Change(change_id.clone()),
@@ -2499,6 +2514,68 @@ pub(crate) fn backend_sets() -> usize {
     BACKEND_SETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A read-only snapshot of the ledger's repository events, per-change events,
+/// subjects, gaps, and liveness probe. Single-target queries build one once
+/// and borrow slices from it; batched `note_cost` runs build it once on
+/// [`Backends`] and share it across every noted change.
+struct LedgerSnapshot {
+    store_root: std::path::PathBuf,
+    repository: Vec<Event>,
+    change_ids: Vec<String>,
+    changes: BTreeMap<String, Vec<Event>>,
+    gaps: Vec<Value>,
+    subjects: Subjects,
+    landings: crate::landing::Landings,
+    rewrites: Option<std::result::Result<crate::rewrite::RewriteMap, String>>,
+    liveness: std::sync::OnceLock<Snapshot>,
+}
+
+impl LedgerSnapshot {
+    fn from_read(
+        read: &mut CostRead<'_>,
+        store: &Store,
+        backends: &Backends,
+        load_rewrites: bool,
+    ) -> Self {
+        let repository = read.events(Store::REPOSITORY_SCOPE);
+        let change_ids = read.change_ids();
+        let mut changes = BTreeMap::new();
+        for change_id in &change_ids {
+            changes.insert(change_id.clone(), read.events(change_id));
+        }
+        let subjects = Subjects::from_events(&repository, &changes, backends);
+        let landings = crate::landing::Landings::from_events(&repository);
+        let rewrites = load_rewrites.then(|| {
+            read.rewrites(&repository)
+                .map_err(|error| error.to_string())
+        });
+        Self {
+            store_root: store.root.clone(),
+            repository,
+            change_ids,
+            changes,
+            gaps: read.gaps.clone(),
+            subjects,
+            landings,
+            rewrites,
+            liveness: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn read(store: &Store, backends: &Backends, load_rewrites: bool) -> Self {
+        let mut read = CostRead::new(store);
+        Self::from_read(&mut read, store, backends, load_rewrites)
+    }
+
+    fn events(&self, change_id: &str) -> &[Event] {
+        self.changes.get(change_id).map_or(&[], Vec::as_slice)
+    }
+
+    fn liveness(&self) -> &Snapshot {
+        self.liveness.get_or_init(Snapshot::read)
+    }
+}
+
 /// The tapes backends one cost command reads every session through, by
 /// harness, built at its first read. Every worker thread and every change
 /// the command reads shares them, so a store's walk, its catalog and its
@@ -2508,14 +2585,32 @@ pub(crate) fn backend_sets() -> usize {
 pub(super) struct Backends {
     stores: std::sync::OnceLock<BTreeMap<String, Vec<Box<dyn agent_tapes_core::backend::Backend>>>>,
     notes: Option<batch::Batch>,
+    ledger: Option<std::sync::OnceLock<LedgerSnapshot>>,
 }
 
 impl Backends {
     pub(super) fn for_notes(changes: usize) -> Self {
+        let share = changes > 1;
         Self {
-            notes: (changes > 1).then(batch::Batch::default),
+            notes: share.then(batch::Batch::default),
+            ledger: share.then(std::sync::OnceLock::new),
             ..Self::default()
         }
+    }
+
+    fn ledger_snapshot<'a>(
+        &'a self,
+        store: &Store,
+        load_rewrites: bool,
+        owned: &'a mut Option<LedgerSnapshot>,
+    ) -> &'a LedgerSnapshot {
+        if let Some(shared) = self.ledger.as_ref().filter(|_| !load_rewrites) {
+            let held = shared.get_or_init(|| LedgerSnapshot::read(store, self, false));
+            if held.store_root == store.root {
+                return held;
+            }
+        }
+        owned.insert(LedgerSnapshot::read(store, self, load_rewrites))
     }
 
     fn of(&self, harness: &str) -> &[Box<dyn agent_tapes_core::backend::Backend>] {
@@ -3150,9 +3245,20 @@ fn sanitized_facts(held: &CostFacts) -> CostFacts {
     if let Some(spans) = facts.spans.as_mut() {
         for segment in &mut spans.segments {
             *segment.facts = sanitized_facts(&segment.facts);
+            for part in &mut segment.estimates {
+                *part.facts = sanitized_facts(&part.facts);
+            }
         }
         for figure in spans.remainder.iter_mut().chain(spans.whole.iter_mut()) {
             **figure = sanitized_facts(figure);
+        }
+        if let Some(withheld) = spans
+            .estimate
+            .as_mut()
+            .and_then(|estimate| estimate.withheld.as_mut())
+            .filter(|reason| !portable_cost_metadata(reason))
+        {
+            *withheld = "retained measurement gap".to_string();
         }
     }
     // Segments that cannot be classified leave the session whole.
@@ -4612,19 +4718,18 @@ struct Subjects {
 }
 
 impl Subjects {
-    fn read(read: &mut CostRead<'_>, repository: &[Event], backends: &Backends) -> Self {
+    fn from_events(
+        repository: &[Event],
+        changes: &BTreeMap<String, Vec<Event>>,
+        backends: &Backends,
+    ) -> Self {
         let mut candidates: BTreeSet<(String, String)> = repository
             .iter()
             .filter_map(subject_of)
             .map(|(key, _)| key)
             .collect();
-        for change_id in read.change_ids() {
-            candidates.extend(
-                read.events(&change_id)
-                    .iter()
-                    .filter_map(subject_of)
-                    .map(|(key, _)| key),
-            );
+        for events in changes.values() {
+            candidates.extend(events.iter().filter_map(subject_of).map(|(key, _)| key));
         }
         let mut subjects = Self {
             sessions: BTreeSet::new(),
@@ -4736,8 +4841,11 @@ struct Ledger {
     /// Acting events on the selected work without a usable harness and
     /// session: whoever wrote them cannot be named or measured.
     unattributed_events: usize,
-    /// No ledger record went unread.
+    /// No ledger record went unread across any scope.
     complete: bool,
+    /// No repository-scope or import-batch record went unread, so missing
+    /// `run-ended` records are authoritative rather than potentially hidden.
+    repository_complete: bool,
 }
 
 impl Person {
@@ -4772,18 +4880,14 @@ impl Ledger {
 /// One pass over the repository's dispatches and every change's events, so a
 /// session's membership names each change it acted on, not only the selected
 /// ones.
-fn read_ledger(
-    read: &mut CostRead<'_>,
-    selection: &Selection,
-    repository: &[Event],
-    assigned: &Assigned,
-    subjects: &Subjects,
-) -> Ledger {
+fn read_ledger(snapshot: &LedgerSnapshot, selection: &Selection, assigned: &Assigned) -> Ledger {
     let selected: BTreeSet<&WorkKey> = selection.items.iter().map(|item| &item.key).collect();
+    let subjects = &snapshot.subjects;
     let mut ledger = Ledger {
         people: BTreeMap::new(),
         unattributed_events: 0,
         complete: false,
+        repository_complete: false,
     };
     let mut note = |event: &Event, work: WorkKey| {
         let on_selection = selected.contains(&work);
@@ -4843,25 +4947,24 @@ fn read_ledger(
             }
         }
     };
-    for event in repository {
+    for event in &snapshot.repository {
         if let Some(work) = assigned.dispatches.get(&event.event_id) {
             note(event, work.clone());
         }
     }
     // A landing's completion closes each member through a closure derived
     // from it, which makes the lander each member's integrator.
-    let landings = crate::landing::Landings::from_events(repository);
-    for change_id in read.change_ids() {
-        let events = read.events(&change_id);
-        let derived = landings.derived_events(&change_id);
-        for event in crate::landing::with_derived(&events, derived) {
+    for change_id in &snapshot.change_ids {
+        let derived = snapshot.landings.derived_events(change_id);
+        for event in crate::landing::with_derived(snapshot.events(change_id), derived) {
             note(&event, WorkKey::Change(change_id.clone()));
         }
     }
     for (key, person) in &mut ledger.people {
         person.bound = assigned.bound.contains(key);
     }
-    ledger.complete = read.gaps.is_empty();
+    ledger.complete = snapshot.gaps.is_empty();
+    ledger.repository_complete = !snapshot.gaps.iter().any(is_repository_gap);
     ledger
 }
 
@@ -5033,10 +5136,11 @@ fn identity_groups(members: &[&SessionRow]) -> Vec<Vec<String>> {
 }
 
 /// Whether a row's recorded relatives are unknown, so it may overlap any
-/// other. A native child's identity is its parent's recording naming it,
-/// whether or not it was measured.
+/// other. A Claude native child's identity is its parent's recording naming
+/// it, whether or not it was measured; any other harness's bound child is a
+/// standalone session whose own lineage establishes its relatives.
 fn lineage_unknown(row: &SessionRow) -> bool {
-    if row.parent.is_some() {
+    if row.parent.is_some() && row.harness == "claude" {
         return false;
     }
     row.measured
@@ -8641,6 +8745,7 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
             let backends = Backends {
                 stores: std::sync::OnceLock::from(stores),
                 notes: None,
+                ledger: None,
             };
             let facts = read_fresh(&backends, "claude", SESSION_ID, &Plan::default(), 0).unwrap();
             assert!(
@@ -9081,5 +9186,391 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
                 "expected None for {bad:?}"
             );
         }
+    }
+
+    fn fixture_facts(usd: Option<f64>, lineage: Option<CostLineage>) -> CostFacts {
+        CostFacts {
+            reader: TAPES_READER.to_string(),
+            calculation: COST_CALCULATION.to_string(),
+            frontier: 100,
+            digest: Some("sha256:0123456789abcdef".to_string()),
+            basis: Some("summed-requests".to_string()),
+            coverage: Some("session".to_string()),
+            source_started_at: None,
+            source_start_uncertain: false,
+            quantity_gaps: None,
+            counters: CostCounters {
+                input: Some(100),
+                output: Some(50),
+                ..CostCounters::default()
+            },
+            lineage,
+            harness_estimate_usd: usd,
+            incomplete: Vec::new(),
+            selection: Some("active-branch".to_string()),
+            disjoint: None,
+            cost_coverage: None,
+            events: None,
+            residual: None,
+            liveness: None,
+            served_model: Some("fixture-model".to_string()),
+            attribution_uncertain: false,
+            by_model: Vec::new(),
+            spans: None,
+            list_price: None,
+            request_terms: CostRequestTerms::default(),
+        }
+    }
+
+    fn fixture_row(
+        harness: &str,
+        session: &str,
+        parent: Option<&str>,
+        facts: Option<CostFacts>,
+    ) -> SessionRow {
+        SessionRow {
+            harness: harness.to_string(),
+            session: session.to_string(),
+            spans: Vec::new(),
+            membership: BTreeSet::from([WorkKey::Change("chg-1".to_string())]),
+            measured: Measured {
+                source: if facts.is_some() {
+                    Source::Fresh
+                } else {
+                    Source::Unavailable(READ_FAILED.to_string())
+                },
+                facts,
+                conflict: None,
+                retained_liveness: None,
+                retained_at: None,
+            },
+            split: Split::Whole,
+            overlap: BTreeSet::new(),
+            participation: None,
+            acted: BTreeSet::new(),
+            liveness: None,
+            agent: None,
+            agent_conflict: None,
+            parent: parent.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn non_claude_bound_child_with_unknown_lineage_withholds_overlapping_totals() {
+        let parent = fixture_row(
+            "codex",
+            "parent-sess",
+            None,
+            Some(fixture_facts(Some(0.20), Some(CostLineage::default()))),
+        );
+        let unknown_child = fixture_row(
+            "codex",
+            "child-sess",
+            Some("parent-sess"),
+            Some(fixture_facts(
+                Some(0.10),
+                Some(CostLineage {
+                    parent: Some("parent-sess".to_string()),
+                    unknown: vec!["lineage read failed".to_string()],
+                    ..CostLineage::default()
+                }),
+            )),
+        );
+        assert!(lineage_unknown(&unknown_child));
+        let members = [&parent, &unknown_child];
+        assert!(!identity_groups(&members).is_empty());
+        let agg = aggregate(&members, &[], Figure::Usd);
+        assert_ne!(agg.status, "complete");
+        assert!(agg.amount.is_none());
+        assert!(
+            agg.reasons
+                .iter()
+                .any(|reason| reason.contains("incomplete identity")),
+            "{:?}",
+            agg.reasons
+        );
+        assert_eq!(identity(&members)["status"], "incomplete");
+
+        // A non-Claude bound child whose own lineage is missing is also unknown.
+        let unmeasured_codex_child =
+            fixture_row("codex", "child-unmeasured", Some("parent-sess"), None);
+        assert!(lineage_unknown(&unmeasured_codex_child));
+
+        // A non-Claude bound child with clean lineage is known and does not
+        // spuriously withhold totals.
+        let known_child = fixture_row(
+            "codex",
+            "child-clean",
+            Some("parent-sess"),
+            Some(fixture_facts(
+                Some(0.10),
+                Some(CostLineage {
+                    parent: Some("parent-sess".to_string()),
+                    ..CostLineage::default()
+                }),
+            )),
+        );
+        assert!(!lineage_unknown(&known_child));
+        assert!(identity_groups(&[&parent, &known_child]).is_empty());
+
+        // A Claude native child's identity comes from its parent's recording
+        // even when unmeasured.
+        let claude_child = fixture_row("claude", "p::agent-1", Some("p"), None);
+        assert!(!lineage_unknown(&claude_child));
+    }
+
+    #[test]
+    fn sanitized_facts_sanitizes_estimate_parts_and_preserves_valid_spans() {
+        let mut dirty_part = fixture_facts(Some(-5.0), Some(CostLineage::default()));
+        dirty_part.reader = "/private/path/reader".to_string();
+        dirty_part.served_model = Some("bad/model\nname".to_string());
+        dirty_part.incomplete = vec!["/secret/file.jsonl".to_string()];
+
+        let zero_with_tokens_part = fixture_facts(Some(0.0), Some(CostLineage::default()));
+
+        let mut outer = fixture_facts(Some(0.05), Some(CostLineage::default()));
+        outer.spans = Some(CostSpans {
+            unsplit: None,
+            segments: vec![CostSegment {
+                from: None,
+                to: None,
+                work: vec!["change:chg-1".to_string()],
+                runs: Vec::new(),
+                requests: 2,
+                facts: Box::new(fixture_facts(Some(0.05), Some(CostLineage::default()))),
+                estimates: vec![
+                    CostEstimatePart {
+                        from: None,
+                        to: None,
+                        work: Some("change:chg-1".to_string()),
+                        requests: 1,
+                        facts: Box::new(dirty_part),
+                    },
+                    CostEstimatePart {
+                        from: None,
+                        to: None,
+                        work: Some("change:chg-2".to_string()),
+                        requests: 1,
+                        facts: Box::new(zero_with_tokens_part),
+                    },
+                ],
+            }],
+            remainder: None,
+            remainder_requests: 0,
+            whole: Some(Box::new(fixture_facts(
+                Some(0.05),
+                Some(CostLineage::default()),
+            ))),
+            estimate: Some(CostEstimate {
+                basis: "working-stretch".to_string(),
+                idle_ms: DEFAULT_IDLE_MS,
+                withheld: Some("/nonportable/path".to_string()),
+            }),
+        });
+
+        let sanitized = sanitized_facts(&outer);
+        let spans = sanitized
+            .spans
+            .as_ref()
+            .expect("sanitized estimate parts must keep retained spans intact");
+        assert!(spans.portable());
+        assert_eq!(
+            spans
+                .estimate
+                .as_ref()
+                .and_then(|est| est.withheld.as_deref()),
+            Some("retained measurement gap")
+        );
+
+        let part_zero = &spans.segments[0].estimates[0].facts;
+        assert_eq!(part_zero.reader, "retained metadata unavailable");
+        assert_eq!(part_zero.served_model, None);
+        assert_eq!(part_zero.harness_estimate_usd, None);
+        assert!(part_zero
+            .quantity_gaps
+            .as_ref()
+            .and_then(|gaps| gaps.get("usd"))
+            .is_some_and(|reasons| reasons.iter().any(|r| r.contains("invalid"))));
+
+        let part_one = &spans.segments[0].estimates[1].facts;
+        assert_eq!(part_one.harness_estimate_usd, None);
+        assert!(part_one
+            .quantity_gaps
+            .as_ref()
+            .and_then(|gaps| gaps.get("usd"))
+            .is_some_and(|reasons| reasons.iter().any(|r| r.contains("zero price"))));
+    }
+
+    #[test]
+    fn unrelated_change_gap_does_not_silence_open_executor_liveness() {
+        assert!(!is_repository_gap(
+            &json!({"record": "chg-other:evt-1", "reason": "ledger record unreadable"})
+        ));
+        assert!(!is_repository_gap(
+            &json!({"record": "changes", "reason": "ledger directory unavailable"})
+        ));
+        assert!(is_repository_gap(
+            &json!({"record": "repository:evt-1", "reason": "ledger record unreadable"})
+        ));
+        assert!(is_repository_gap(
+            &json!({"record": "import:batch-1", "reason": "published import unreadable"})
+        ));
+
+        let open_span = Span {
+            dispatch_event_id: "evt-dispatch-1".to_string(),
+            dispatched_at: chrono::Utc::now(),
+            ended_at: None,
+            route: None,
+            forked_from: None,
+            parent: None,
+            caller: None,
+            handle: None,
+            role: None,
+            round: None,
+            work: WorkKey::Change("chg-1".to_string()),
+        };
+        let fresh_measured = Measured {
+            source: Source::Fresh,
+            facts: Some(fixture_facts(Some(0.05), Some(CostLineage::default()))),
+            conflict: None,
+            retained_liveness: None,
+            retained_at: None,
+        };
+        let retained_measured = Measured {
+            source: Source::Retained("evt-ret".to_string(), "source missing".to_string()),
+            facts: Some(fixture_facts(Some(0.05), Some(CostLineage::default()))),
+            conflict: None,
+            retained_liveness: None,
+            retained_at: None,
+        };
+
+        // Repository scope complete (e.g. only an unrelated change gap): open
+        // executor dispatch reports missing run end and stays non-final.
+        let with_repo_complete = SessionLiveness::executor(
+            &fresh_measured,
+            Liveness::Unknown("unavailable"),
+            std::slice::from_ref(&open_span),
+            true,
+        );
+        assert!(with_repo_complete
+            .incomplete
+            .as_deref()
+            .is_some_and(|reason| reason.contains("evt-dispatch-1")
+                && reason.contains("no recorded run end")));
+        assert_eq!(with_repo_complete.json()["final"], false);
+
+        // Repository scope incomplete: unknown liveness or stale retained facts
+        // must still keep the open executor non-final rather than silencing it.
+        let repo_gap_unknown = SessionLiveness::executor(
+            &fresh_measured,
+            Liveness::Unknown("unavailable"),
+            std::slice::from_ref(&open_span),
+            false,
+        );
+        assert!(repo_gap_unknown.incomplete.is_some());
+        assert_eq!(repo_gap_unknown.json()["final"], false);
+
+        let repo_gap_stale_retained = SessionLiveness::executor(
+            &retained_measured,
+            Liveness::Ended,
+            std::slice::from_ref(&open_span),
+            false,
+        );
+        assert_eq!(
+            repo_gap_stale_retained.incomplete.as_deref(),
+            Some(RETAINED_BEFORE_END)
+        );
+        assert_eq!(repo_gap_stale_retained.json()["final"], false);
+
+        // Fresh read with agent-status confirming Ended is final even when
+        // repository scope had an unreadable record.
+        let repo_gap_confirmed_ended = SessionLiveness::executor(
+            &fresh_measured,
+            Liveness::Ended,
+            std::slice::from_ref(&open_span),
+            false,
+        );
+        assert_eq!(repo_gap_confirmed_ended.incomplete, None);
+        assert_eq!(repo_gap_confirmed_ended.json()["final"], true);
+
+        // Verify `read_ledger` keeps `repository_complete = true` while marking
+        // `complete = false` when only a peer change directory has a corrupt file.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::for_tests(&tmp.path().join("store"));
+        let bad_dir = store.root.join("changes/chg-bad/events");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("evt-corrupt.json"), "not json").unwrap();
+        let backends = Backends::default();
+        let snapshot = LedgerSnapshot::read(&store, &backends, false);
+        let selection = Selection {
+            target: json!({"kind": "change", "id": "chg-1"}),
+            items: vec![WorkItem {
+                key: WorkKey::Change("chg-1".to_string()),
+                lineage: Vec::new(),
+                journal_members: BTreeSet::new(),
+                source: None,
+                complete: true,
+            }],
+            gaps: Vec::new(),
+            ledger_gaps: Vec::new(),
+            readable: true,
+        };
+        let assigned = Assigned {
+            runs: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            dispatches: BTreeMap::new(),
+            bound: BTreeSet::new(),
+        };
+        let ledger = read_ledger(&snapshot, &selection, &assigned);
+        assert!(!ledger.complete);
+        assert!(ledger.repository_complete);
+    }
+
+    #[test]
+    fn backends_for_notes_shares_ledger_snapshot_across_multiple_changes() {
+        use crate::store::LocalEvent;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::for_tests(&tmp.path().join("store"));
+        for change_id in ["chg-note-a", "chg-note-b"] {
+            let mut opened = LocalEvent::draft(
+                serde_json::from_value(json!({
+                    "schema_version": crate::model::SCHEMA_VERSION,
+                    "event_id": "",
+                    "repository_id": "repo",
+                    "change_id": change_id,
+                    "actor": "tester",
+                    "created_at": "2026-10-01T00:00:00Z",
+                    "event_type": "change-opened",
+                    "slug": change_id,
+                    "title": change_id,
+                    "profile": "default",
+                    "branch": format!("arc/{change_id}"),
+                    "target_branch": "master",
+                    "base": "1111111111111111111111111111111111111111",
+                }))
+                .unwrap(),
+            );
+            store.append_local_event(&mut opened).unwrap();
+        }
+
+        let shared = Backends::for_notes(2);
+        let mut owned_a = None;
+        let mut owned_b = None;
+        let snap_a = shared.ledger_snapshot(&store, false, &mut owned_a);
+        let snap_b = shared.ledger_snapshot(&store, false, &mut owned_b);
+        let ptr_a: *const LedgerSnapshot = snap_a;
+        assert!(std::ptr::eq(snap_a, snap_b));
+        assert_eq!(snap_a.change_ids, vec!["chg-note-a", "chg-note-b"]);
+        let expected_ids = snap_a.change_ids.clone();
+        assert!(owned_a.is_none());
+        assert!(owned_b.is_none());
+
+        let unshared = Backends::default();
+        let mut owned_c = None;
+        let snap_c = unshared.ledger_snapshot(&store, false, &mut owned_c);
+        assert!(!std::ptr::eq(ptr_a, snap_c));
+        assert_eq!(snap_c.change_ids, expected_ids);
+        assert!(owned_c.is_some());
     }
 }

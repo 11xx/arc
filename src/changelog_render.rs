@@ -7,9 +7,9 @@
 //! as the leader of its own process group, with the environment arc was
 //! given. It reads the request document its caller gives it on stdin, or
 //! gets a null stdin when there is none, and answers on stdout. Every way it
-//! can fail to answer — it cannot start, it exits non-zero, it overruns its
+//! can fail to answer (it cannot start, it exits non-zero, it overruns its
 //! deadline, it prints more than `MAX_OUTPUT_BYTES`, or it prints bytes that
-//! are not UTF-8 — is a refusal carrying the tail of its stderr, and the
+//! are not UTF-8) is a refusal carrying the tail of its stderr, and the
 //! caller writes nothing.
 
 use crate::process_group::{read_tail, OwnedGroup, STDERR_TAIL_BYTES};
@@ -196,6 +196,7 @@ fn run_command(
     });
 
     let mut exited = false;
+    let mut group_killed = false;
     let (mut stdout_finished, mut stderr_finished) = (false, false);
     let mut timed_out = false;
     let mut drain_until = None;
@@ -204,6 +205,16 @@ fn run_command(
             exited = group
                 .leader_exited()
                 .with_context(|| format!("failed to wait for {role}"))?;
+            if exited && !group_killed {
+                // Signal the process group as soon as the leader exits so
+                // descendants inheriting stdout, stderr, or stdin do not hold
+                // pipes open until the deadline. The leader stays unreaped
+                // until `group.stop()` so its PGID remains reserved.
+                group
+                    .kill()
+                    .with_context(|| format!("failed to kill remaining {role} processes"))?;
+                group_killed = true;
+            }
         }
         while let Ok(stream) = done_rx.try_recv() {
             match stream {
@@ -218,9 +229,12 @@ fn run_command(
             break;
         }
         if drain_until.is_none() && Instant::now() >= deadline {
-            group
-                .kill()
-                .with_context(|| format!("failed to kill overrunning {role}"))?;
+            if !group_killed {
+                group
+                    .kill()
+                    .with_context(|| format!("failed to kill overrunning {role}"))?;
+                group_killed = true;
+            }
             timed_out = true;
             drain_until = Some(Instant::now() + DRAIN_GRACE);
         }
@@ -393,5 +407,78 @@ mod tests {
             "renderer leader was reaped while its group could still be signalled"
         );
         assert_eq!(answer.unwrap(), "");
+    }
+
+    /// A renderer that forks a background grandchild inheriting stdout,
+    /// stderr, and stdin finishes promptly once the leader exits, without
+    /// stalling until the full render deadline or refusing as timed out.
+    #[test]
+    fn a_renderer_with_a_grandchild_holding_stdio_finishes_promptly() {
+        use crate::process_group::test_support::{
+            ends_within, read_pid, HANG_BOUND, OUTLIVING_SECS,
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        let timeout = Duration::from_secs(60);
+        let started = Instant::now();
+        let answer = run(
+            "changelog renderer",
+            &[
+                "sh".into(),
+                "-c".into(),
+                format!("sleep {OUTLIVING_SECS} & echo $! > grandchild.pid; printf rendered"),
+            ],
+            cwd.path(),
+            Some(b"request"),
+            timeout,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        let grandchild = read_pid(cwd.path(), "grandchild.pid");
+        let ended = ends_within(grandchild, HANG_BOUND);
+        if !ended {
+            crate::process_group::test_support::kill(grandchild);
+        }
+        assert_eq!(answer.unwrap(), "rendered");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "renderer with grandchild holding stdio stalled for {elapsed:?}"
+        );
+        assert!(
+            ended,
+            "renderer grandchild {grandchild} outlived the renderer"
+        );
+
+        let started_fail = Instant::now();
+        let refusal = run(
+            "changelog renderer",
+            &[
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "sleep {OUTLIVING_SECS} & echo $! > fail.pid; printf 'render failed\\n' >&2; exit 3"
+                ),
+            ],
+            cwd.path(),
+            Some(b"request"),
+            timeout,
+        )
+        .unwrap()
+        .unwrap_err();
+        let elapsed_fail = started_fail.elapsed();
+        let fail_pid = read_pid(cwd.path(), "fail.pid");
+        let fail_ended = ends_within(fail_pid, HANG_BOUND);
+        if !fail_ended {
+            crate::process_group::test_support::kill(fail_pid);
+        }
+        assert!(matches!(refusal.cause, Cause::Exit(Some(3))));
+        assert_eq!(refusal.stderr_tail, "render failed\n");
+        assert!(
+            elapsed_fail < Duration::from_secs(10),
+            "failing renderer with grandchild holding stdio stalled for {elapsed_fail:?}"
+        );
+        assert!(
+            fail_ended,
+            "failing renderer grandchild {fail_pid} outlived it"
+        );
     }
 }
