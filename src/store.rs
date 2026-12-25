@@ -4855,6 +4855,17 @@ impl Store {
         {
             self.advance_event_id(newest)?;
         }
+        let dir = self.root.join("imports");
+        create_private_dir_all(&dir).map_err(|error| crate::model::OperationFailure {
+            published: false,
+            message: format!("batch directory preparation failed: {error:#}"),
+        })?;
+        let path = dir.join(format!("{}.json", ids::new_identifier()));
+        // The format rises before the batch appears, so no older binary reads a
+        // batch it cannot interpret. Writing the batch out first keeps a
+        // refused publication from raising it.
+        let staged = crate::replica::StagedRecord::write(&path, &serde_json::to_vec_pretty(batch)?)
+            .context("import admission publication failed; nothing was published")?;
         if batch
             .events
             .iter()
@@ -4911,12 +4922,6 @@ impl Store {
         {
             self.stamp_format_locked(17)?;
         }
-        let dir = self.root.join("imports");
-        create_private_dir_all(&dir).map_err(|error| crate::model::OperationFailure {
-            published: false,
-            message: format!("batch directory preparation failed: {error:#}"),
-        })?;
-        let path = dir.join(format!("{}.json", ids::new_identifier()));
         if adopt_budgets
             || batch
                 .events
@@ -4935,7 +4940,7 @@ impl Store {
             self.stamp_format_locked(10)?;
         }
         self.stamp_format_locked(7)?;
-        crate::replica::write_exclusive(&path, &serde_json::to_vec_pretty(batch)?).context(
+        staged.publish().context(
             "import admission publication failed; inspect the published batch before retrying",
         )?;
         Ok(())

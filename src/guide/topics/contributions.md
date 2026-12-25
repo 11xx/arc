@@ -121,7 +121,9 @@ CONTRIBUTION TRAILERS
     commit's role line carries a placeholder or a session id, or a person
     without an email, under placeholder-contribution-trailers, and when a
     commit's `Planned-by` or `Orchestrated-by` violates the single-participant
-    rule under single-participant-contribution-trailers, naming each commit and
+    rule under single-participant-contribution-trailers (reported as ambiguous,
+    with no remedy, when several recorded contributors share the coordinate),
+    naming each commit and
     line and arc history rewrite trailers --from <rev> --edits <file>, whose
     `arc-trailer-edits/1` lines drop or replace exactly those lines and leave
     the valid lines under the same key. None of these advisories block

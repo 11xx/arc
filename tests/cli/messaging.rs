@@ -2641,6 +2641,74 @@ fn catchup_thread_matches_declared_recorded_and_inferred_single_query_with_deleg
         !text.contains('\u{2014}') && !text.contains('\u{00b7}'),
         "{text}"
     );
+
+    // A row both recorded under the link and matched by a projected session
+    // is printed once, and the other match is counted. JSON keeps both.
+    let twice = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", codex_lead)
+            .env("ARC_SESSION_LINK", &link)
+            .args(["journal", "note", "art-twice", "--title", "Matched Twice"]),
+    );
+    let twice = Path::new(twice.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let read = |extra: &[&str]| {
+        stdout(
+            repo.arc(&repo.root)
+                .env("T3CODE_HOME", &t3_home)
+                .args(["catchup", "--thread", &shorthand])
+                .args(extra),
+        )
+    };
+    let text = read(&[]);
+    assert_eq!(text.matches(&twice).count(), 1, "{text}");
+    assert!(
+        text.contains("  1 item(s) listed above also match a projected session"),
+        "{text}"
+    );
+    assert!(text.contains(&art_inf_file), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&read(&["--json"])).unwrap();
+    for group in ["recorded", "inferred"] {
+        assert!(
+            json[group]["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == twice.as_str()),
+            "{group}: {json}"
+        );
+    }
+}
+
+/// Work left uncommitted in an open change's own worktree is in no patchset,
+/// so the worktree row is the one place a takeover can see it.
+#[test]
+fn catchup_names_uncommitted_work_in_an_open_change_worktree() {
+    let repo = Repo::new();
+    repo.commit(&repo.root, "kept.txt", "kept\n", "feat: base");
+    stdout(repo.arc(&repo.root).args(["begin", "unfinished"]));
+    let worktree = repo.home.join(".worktrees/repo-unfinished");
+    let clean = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(!clean.contains("uncommitted"), "{clean}");
+
+    fs::write(worktree.join("kept.txt"), "half a repair\n").unwrap();
+    fs::write(worktree.join("new.txt"), "new\n").unwrap();
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(
+        text.contains("repo-unfinished  1 uncommitted, 1 untracked"),
+        "{text}"
+    );
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    let usage = &json["worktrees"]["changes"][0];
+    assert_eq!(usage["dirty_files"], 1, "{json}");
+    assert_eq!(usage["untracked_files"], 1, "{json}");
 }
 
 #[test]

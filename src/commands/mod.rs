@@ -584,7 +584,10 @@ impl Ctx {
         use crate::coordinate::{actor_defect, is_placeholder, model_defect};
         if let Some(subject) = self.on_behalf_of.as_deref().and_then(ModelSubject::parse) {
             if let Some(model) = subject.model {
-                if let Some(defect) = model_defect(model, subject.session) {
+                // A subject that names no session is judged against the
+                // caller's, whose id may stand where the model belongs.
+                let session = subject.session.or(self.session.as_deref());
+                if let Some(defect) = model_defect(model, session) {
                     bail!(
                         "--on-behalf-of/ARC_ON_BEHALF_OF declares model {model:?}: {}",
                         defect.reason()

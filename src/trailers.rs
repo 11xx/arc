@@ -2225,6 +2225,27 @@ fn review_identity(
     })
 }
 
+/// How many recorded contributors of `state` render as the coordinate `value`.
+/// Above one, a commit line carrying it cannot say which of them it credits.
+pub(crate) fn contributors_at(state: &crate::state::ChangeState, value: &str) -> usize {
+    let mut actors = std::collections::BTreeSet::new();
+    for patchset in &state.patchsets {
+        let subjects = if patchset.contributors.is_empty() {
+            vec![patchset.effective_author()]
+        } else {
+            patchset.contributors.iter().map(String::as_str).collect()
+        };
+        for subject in subjects {
+            if implementation_identity(state, patchset, subject)
+                .is_ok_and(|coordinate| same_participant(&coordinate, value))
+            {
+                actors.insert(subject);
+            }
+        }
+    }
+    actors.len()
+}
+
 /// The coordinate `subject` is credited with on `patchset`, or why none is.
 ///
 /// A subject that is a fresh coordinate supplies itself. The recorder's

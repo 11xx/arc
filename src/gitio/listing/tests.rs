@@ -136,10 +136,21 @@ fn walked_ancestry_is_each_merge_base_answer() {
             gitio::is_ancestor(root, head, &history.master).unwrap(),
         );
         assert_eq!(walk.ancestry(head), alone, "{head}");
+        let base = gitio::merge_base(root, &history.master, head).unwrap();
+        assert_eq!(walk.merge_base(head), Some(base), "{head}");
     }
     let behind = gitio::rev_parse(root, "master~1").unwrap();
     let walk = Walk::from(root, &behind, &BTreeSet::from([history.master.as_str()])).unwrap();
     assert_eq!(walk.ancestry(&history.master), (true, false));
+    // A head that merged the target twice leaves two candidates to Git.
+    let twice = Walk {
+        target: "t2".into(),
+        parents: HashMap::from([
+            ("head".into(), vec!["mid".into(), "t2".into()]),
+            ("mid".into(), vec!["t1".into()]),
+        ]),
+    };
+    assert_eq!(twice.merge_base("head"), None);
 }
 
 /// Rejects a range ordered other than `rev-list --reverse` orders it, and a
@@ -188,21 +199,21 @@ fn batched_cleanliness_is_each_status_answer() {
         .collect();
     std::fs::write(worktrees[1].join("new.txt"), "new\n").unwrap();
     std::fs::write(worktrees[2].join("shared.txt"), "edited\n").unwrap();
-    let batched = cleanliness(root, &worktrees);
+    let batched = worktree_dirt(root, &worktrees);
     assert_eq!(batched.len(), worktrees.len());
     for worktree in &worktrees {
         assert_eq!(
             batched[worktree],
-            gitio::is_clean(worktree).unwrap(),
+            gitio::worktree_dirt(worktree).unwrap(),
             "{}",
             worktree.display()
         );
     }
-    assert!(batched[&worktrees[0]]);
+    assert_eq!(batched[&worktrees[0]], (0, 0));
 
     let mut unreadable = worktrees.clone();
     unreadable.insert(1, fixture._tmp.path().join("gone"));
-    assert!(cleanliness(root, &unreadable).is_empty());
+    assert!(worktree_dirt(root, &unreadable).is_empty());
 }
 
 /// Claim: batched identity prefetch returns raw author and committer emails

@@ -48,10 +48,13 @@ struct Answers {
     common_ancestor_ranges: HashSet<Pair>,
     identities: HashMap<Pair, Identities>,
     changed: HashMap<Pair, Vec<String>>,
+    merge_bases: HashMap<Pair, String>,
 }
 
 static ANSWERS: OnceLock<Mutex<HashMap<PathBuf, Answers>>> = OnceLock::new();
-static CLEAN: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+/// Changed tracked entries and untracked entries, as `status` lists them.
+pub type Dirt = (usize, usize);
+static DIRT: OnceLock<Mutex<HashMap<PathBuf, Dirt>>> = OnceLock::new();
 
 /// Forget every answer and cleanliness held: a branch moved or a worktree
 /// changed since they were read.
@@ -62,8 +65,8 @@ pub(super) fn forget() {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
-    if let Some(clean) = CLEAN.get() {
-        clean.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    if let Some(dirt) = DIRT.get() {
+        dirt.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -217,6 +220,13 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
                 answers.merges.insert((*asked).clone(), outcome.clone());
             }
         }
+        for ((target, head), (target_id, head_id)) in &merges {
+            let walk = walks.get(target_id.as_str());
+            if let Some(base) = walk.and_then(|walk| walk.merge_base(head_id)) {
+                answers.merge_bases.insert(pair(target, head), base.clone());
+                answers.merge_bases.insert(pair(head, target), base);
+            }
+        }
         for ((target, head), (target_id, head_id)) in &ancestry {
             if let Some(walk) = walks.get(target_id.as_str()) {
                 let (forward, backward) = walk.ancestry(head_id);
@@ -241,12 +251,11 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
         }
     });
 
-    let cleanliness = cleanliness(cwd, &wanted.worktrees);
-    CLEAN
-        .get_or_init(Default::default)
+    let dirt = worktree_dirt(cwd, &wanted.worktrees);
+    DIRT.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .extend(cleanliness);
+        .extend(dirt);
 }
 
 /// Answer `git diff --name-only <base>...<head>` for each of `ranges`. Does
@@ -308,9 +317,19 @@ pub(super) fn changed_paths(cwd: &Path, base: &str, head: &str) -> Option<Vec<St
     })
 }
 
+/// `git merge-base <a> <b>` for a target and a head a listing asked about.
+pub(super) fn merge_base(cwd: &Path, a: &str, b: &str) -> Option<String> {
+    with(cwd, |answers| answers.merge_bases.get(&pair(a, b)).cloned())
+}
+
 pub(super) fn is_clean(worktree: &Path) -> Option<bool> {
-    CLEAN
-        .get()?
+    dirt(worktree).map(|dirt| dirt == (0, 0))
+}
+
+/// What `status` lists in a worktree a listing asked about. An untracked
+/// directory is one entry.
+pub(crate) fn dirt(worktree: &Path) -> Option<Dirt> {
+    DIRT.get()?
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(worktree)
@@ -504,6 +523,19 @@ impl Walk {
             .collect()
     }
 
+    /// The merge base of the target and `head`, when the walk leaves one
+    /// candidate. Everything both reach is reachable from the boundary, so a
+    /// boundary of one commit is the best common ancestor.
+    fn merge_base(&self, head: &str) -> Option<String> {
+        if !self.parents.contains_key(head) {
+            return Some(head.to_string());
+        }
+        let boundary = self.boundary(&self.reached(head));
+        let mut candidates = boundary.into_iter();
+        let base = candidates.next()?;
+        candidates.next().is_none().then(|| base.to_string())
+    }
+
     /// Whether the target is an ancestor of `head`, and whether `head` is an
     /// ancestor of the target, as `merge-base --is-ancestor` answers each.
     fn ancestry(&self, head: &str) -> (bool, bool) {
@@ -544,13 +576,13 @@ impl Walk {
     }
 }
 
-/// Whether each worktree is clean, as `status --porcelain` answers it, from
-/// one `for-each-repo` that runs `status --porcelain=v2 --branch` in each in
+/// How many entries `status --porcelain` lists in each worktree, from one
+/// `for-each-repo` that runs `status --porcelain=v2 --branch` in each in
 /// turn. Every run begins with its `# branch.oid` header, which no entry line
 /// can, so the output splits into one answer per worktree in the order they
 /// were named. A worktree whose path cannot be one configuration value, or a
 /// run that fails or answers a different number of worktrees, answers none.
-fn cleanliness(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, bool> {
+fn worktree_dirt(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, Dirt> {
     const KEY: &str = "arc.listing-worktree";
     let worktrees: Vec<&PathBuf> = worktrees
         .iter()
@@ -578,13 +610,14 @@ fn cleanliness(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, bool> {
     let Ok(output) = git(cwd, &args) else {
         return HashMap::new();
     };
-    let mut answers: Vec<bool> = Vec::new();
+    let mut answers: Vec<Dirt> = Vec::new();
     for line in output.lines() {
         if line.starts_with("# branch.oid ") {
-            answers.push(true);
+            answers.push((0, 0));
         } else if !line.starts_with("# ") && !line.is_empty() {
             match answers.last_mut() {
-                Some(clean) => *clean = false,
+                Some((_, untracked)) if line.starts_with("? ") => *untracked += 1,
+                Some((changed, _)) => *changed += 1,
                 None => return HashMap::new(),
             }
         }

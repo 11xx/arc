@@ -208,13 +208,19 @@ pub(super) fn by_current_path(cwd: &Path) -> Result<Option<ForkIdentity>> {
 /// Newest marker first, so the most recent claim about a branch answers.
 pub(super) fn marker_slug_for_branch(cwd: &Path, branch: &str) -> Result<Option<String>> {
     let dir = crate::journal::resolve_dir(cwd)?;
-    let events = crate::journal::read_events(&dir)?;
-    Ok(fork_markers(&dir)
+    let markers: Vec<_> = fork_markers(&dir)
         .into_iter()
-        .find(|marker| {
-            marker_branch(marker).as_deref() == Some(branch)
-                && !crate::journal::is_consumed(&events, marker.filename())
-        })
+        .filter(|marker| marker_branch(marker).as_deref() == Some(branch))
+        .collect();
+    // An unmarked branch is no fork whatever the event log says, so a log
+    // that cannot be read is left to the checks that depend on it.
+    if markers.is_empty() {
+        return Ok(None);
+    }
+    let events = crate::journal::read_events(&dir)?;
+    Ok(markers
+        .into_iter()
+        .find(|marker| !crate::journal::is_consumed(&events, marker.filename()))
         .map(|marker| marker.slug().to_string()))
 }
 

@@ -9464,8 +9464,8 @@ fn journal_doctor_reports_and_recovers_an_interrupted_transition() {
 }
 
 /// A consumed discussion still carries an unanswered question. The source is
-/// closed for new work, but settling that existing question remains visible and
-/// answerable on the source itself.
+/// closed for new work and its question leaves the default queue, but
+/// `--include-closed` lists it and it stays answerable on the source itself.
 #[test]
 fn a_question_remains_answerable_after_its_source_is_consumed() {
     let repo = Repo::new();
@@ -9494,10 +9494,12 @@ fn a_question_remains_answerable_after_its_source_is_consumed() {
         .assert()
         .success();
 
-    let waiting = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "questions", "--json"]),
-    );
+    let waiting = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--include-closed",
+        "--json",
+    ]));
     assert_eq!(waiting["questions"][0]["file"], file.as_str());
     assert_eq!(waiting["questions"][0]["question"], question.as_str());
 
@@ -9517,10 +9519,12 @@ fn a_question_remains_answerable_after_its_source_is_consumed() {
         .assert()
         .success();
 
-    let settled = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "questions", "--json"]),
-    );
+    let settled = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--include-closed",
+        "--json",
+    ]));
     assert!(
         settled["questions"].as_array().unwrap().is_empty(),
         "{settled}"
@@ -9529,7 +9533,7 @@ fn a_question_remains_answerable_after_its_source_is_consumed() {
 
 /// Consumption is what makes an artifact archivable, so the source an open
 /// question outlives is exactly the kind that has already moved to the cold
-/// archive. The question stays listed, so it must stay answerable.
+/// archive. `--include-closed` still lists it, so it must stay answerable.
 #[test]
 fn a_question_remains_answerable_after_its_source_is_archived() {
     let repo = Repo::new();
@@ -9562,10 +9566,12 @@ fn a_question_remains_answerable_after_its_source_is_archived() {
         .assert()
         .success();
 
-    let waiting = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "questions", "--json"]),
-    );
+    let waiting = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--include-closed",
+        "--json",
+    ]));
     assert_eq!(waiting["questions"][0]["file"], file.as_str(), "{waiting}");
     // The prose has to survive the move too: a question listed without its
     // own text asks the reader to answer something it cannot show them.
@@ -9590,10 +9596,12 @@ fn a_question_remains_answerable_after_its_source_is_archived() {
         .assert()
         .success();
 
-    let settled = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "questions", "--json"]),
-    );
+    let settled = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--include-closed",
+        "--json",
+    ]));
     assert!(
         settled["questions"].as_array().unwrap().is_empty(),
         "{settled}"

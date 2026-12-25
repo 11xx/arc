@@ -1250,8 +1250,15 @@ fn render_worktree_accounting(accounting: &crate::worktree_usage::WorktreeAccoun
             .bytes
             .map(crate::worktree_usage::human)
             .unwrap_or_else(|| "size unknown".to_string());
+        let dirt = match (usage.dirty_files, usage.untracked_files) {
+            (Some(0), Some(0)) => String::new(),
+            (Some(dirty), Some(untracked)) => {
+                format!("  {dirty} uncommitted, {untracked} untracked")
+            }
+            _ => "  uncommitted work unread".to_string(),
+        };
         println!(
-            "  {}  {}  {}",
+            "  {}  {}  {}{dirt}",
             usage
                 .owners
                 .iter()
@@ -2205,9 +2212,22 @@ pub fn catchup(
                 BTreeMap::new(),
             )),
         };
-        let (forks, unowned, worktrees, sibling_activity, sibling_warnings) = surface_handle
+        let (forks, unowned, mut worktrees, sibling_activity, sibling_warnings) = surface_handle
             .join()
             .unwrap_or_else(|_| (Vec::new(), None, None, Vec::new(), Vec::new()));
+        // The inbox read every open change's worktree in one batch.
+        for usage in worktrees.iter_mut().flat_map(|found| &mut found.changes) {
+            let recorded = usage
+                .owners
+                .iter()
+                .find_map(|owner| states.get(&owner.change_id)?.worktree.as_deref());
+            if let Some((dirty, untracked)) =
+                recorded.and_then(|path| crate::gitio::listing::dirt(Path::new(path)))
+            {
+                usage.dirty_files = Some(dirty);
+                usage.untracked_files = Some(untracked);
+            }
+        }
         let inbox_and_reports = inbox_and_reports.map(|(mut inbox, reports)| {
             if let Some(unowned) = unowned {
                 inbox.absorb_unowned(unowned);
@@ -3261,7 +3281,47 @@ fn format_catchup_thread(output: &ThreadCatchupOutput) -> String {
             );
         }
     } else {
+        let shown = |id: &str| {
+            output
+                .declared
+                .changes
+                .iter()
+                .chain(&output.recorded.changes)
+                .any(|change| change.change_id == id)
+                || output
+                    .recorded
+                    .artifacts
+                    .iter()
+                    .chain(&output.recorded.workbenches)
+                    .chain(&output.recorded.progress_series)
+                    .any(|item| item.id == id)
+        };
+        let repeated = output
+            .inferred
+            .changes
+            .iter()
+            .map(|change| change.change_id.as_str())
+            .chain(
+                output
+                    .inferred
+                    .artifacts
+                    .iter()
+                    .chain(&output.inferred.workbenches)
+                    .chain(&output.inferred.progress_series)
+                    .map(|item| item.id.as_str()),
+            )
+            .filter(|id| shown(id))
+            .count();
+        if repeated > 0 {
+            let _ = writeln!(
+                out,
+                "  {repeated} item(s) listed above also match a projected session"
+            );
+        }
         for ch in &output.inferred.changes {
+            if shown(&ch.change_id) {
+                continue;
+            }
             let via = ch
                 .matched_sessions
                 .iter()
@@ -3275,6 +3335,9 @@ fn format_catchup_thread(output: &ThreadCatchupOutput) -> String {
             );
         }
         for item in &output.inferred.artifacts {
+            if shown(&item.id) {
+                continue;
+            }
             let title = item.title.as_deref().unwrap_or("");
             let via = item
                 .matched_sessions
@@ -3285,6 +3348,9 @@ fn format_catchup_thread(output: &ThreadCatchupOutput) -> String {
             let _ = writeln!(out, "  artifact {}  {title} via {via}", item.id);
         }
         for item in &output.inferred.workbenches {
+            if shown(&item.id) {
+                continue;
+            }
             let title = item.title.as_deref().unwrap_or("");
             let via = item
                 .matched_sessions
@@ -3295,6 +3361,9 @@ fn format_catchup_thread(output: &ThreadCatchupOutput) -> String {
             let _ = writeln!(out, "  workbench {}  {title} via {via}", item.id);
         }
         for item in &output.inferred.progress_series {
+            if shown(&item.id) {
+                continue;
+            }
             let title = item.title.as_deref().unwrap_or("");
             let via = item
                 .matched_sessions

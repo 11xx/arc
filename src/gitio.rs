@@ -930,6 +930,9 @@ fn sole_parent_is(cwd: &Path, base: &str, head: &str) -> bool {
 }
 
 pub fn merge_base(cwd: &Path, a: &str, b: &str) -> Result<String> {
+    if let Some(base) = listing::merge_base(cwd, a, b) {
+        return Ok(base);
+    }
     let direct = || git(cwd, &["merge-base", a, b]);
     if !concrete_pair(a, b) {
         return direct();

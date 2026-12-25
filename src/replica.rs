@@ -1790,41 +1790,70 @@ fn create_private_dir_all(path: &Path) -> Result<()> {
 
 /// Publish one complete JSON record without replacing an existing fact.
 pub(crate) fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::store::forget_shared_reads(Some(path));
-    let file_name = path
-        .file_name()
-        .context("replica event path has no file name")?
-        .to_string_lossy();
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", ids::new_identifier()));
-    let mut published = false;
-    let publish = (|| -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .with_context(|| format!("cannot create {}", temporary.display()))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::hard_link(&temporary, path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
-        published = true;
-        File::open(path.parent().context("replica event path has no parent")?)?.sync_all()?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(&temporary);
-    if published {
-        crate::feed::ledger_written(path);
+    StagedRecord::write(path, bytes)?.publish()
+}
+
+/// A complete, synced record beside the path it will be published at. No
+/// reader sees it before `publish`, and dropping it leaves nothing behind.
+pub(crate) struct StagedRecord {
+    path: PathBuf,
+    temporary: PathBuf,
+}
+
+impl StagedRecord {
+    pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let file_name = path
+            .file_name()
+            .context("replica event path has no file name")?
+            .to_string_lossy();
+        let staged = Self {
+            path: path.to_path_buf(),
+            temporary: path.with_file_name(format!(".{file_name}.{}.tmp", ids::new_identifier())),
+        };
+        let write = || -> Result<()> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staged.temporary)
+                .with_context(|| format!("cannot create {}", staged.temporary.display()))?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        };
+        write().map_err(|error| publication_failure(false, error))?;
+        Ok(staged)
     }
-    publish.map_err(|error| {
-        crate::model::OperationFailure {
-            published,
-            message: format!("{error:#}"),
-        }
-        .into()
-    })
+
+    pub(crate) fn publish(self) -> Result<()> {
+        crate::store::forget_shared_reads(Some(&self.path));
+        fs::hard_link(&self.temporary, &self.path)
+            .with_context(|| format!("cannot create {}", self.path.display()))
+            .map_err(|error| publication_failure(false, error))?;
+        let synced = self
+            .path
+            .parent()
+            .context("replica event path has no parent")
+            .and_then(|dir| Ok(File::open(dir)?.sync_all()?));
+        let _ = fs::remove_file(&self.temporary);
+        crate::feed::ledger_written(&self.path);
+        synced.map_err(|error| publication_failure(true, error))
+    }
+}
+
+impl Drop for StagedRecord {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temporary);
+    }
+}
+
+fn publication_failure(published: bool, error: anyhow::Error) -> anyhow::Error {
+    crate::model::OperationFailure {
+        published,
+        message: format!("{error:#}"),
+    }
+    .into()
 }
 
 pub(crate) fn observed_authority(store: &Store) -> Result<Option<crate::model::AuthorityObserved>> {

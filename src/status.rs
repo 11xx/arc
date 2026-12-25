@@ -6311,7 +6311,10 @@ pub(crate) fn role_trailer_advisories(
     missing_role_trailers_advisory(state, cwd, head, policy, danger, &messages)
         .into_iter()
         .chain(placeholder_role_trailers_advisory(&messages))
-        .chain(single_participant_role_trailers_advisory(&messages))
+        .chain(single_participant_role_trailers_advisory(
+            &messages,
+            |value| crate::trailers::contributors_at(state, value),
+        ))
         .collect()
 }
 
@@ -6470,13 +6473,27 @@ fn placeholder_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> Option<
 
 /// Commit `Planned-by` or `Orchestrated-by` lines that violate the
 /// single-participant rule: what `arc instructions git --check` reports as
-/// `single-participant`.
-fn single_participant_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> Option<Advisory> {
+/// `single-participant`. A coordinate names a model, not a session, so a line
+/// whose coordinate `contributors_at` finds on several recorded contributors
+/// may credit another of them: it is reported as ambiguous, with no remedy.
+fn single_participant_role_trailers_advisory(
+    messages: &[(String, Vec<u8>)],
+    contributors_at: impl Fn(&str) -> usize,
+) -> Option<Advisory> {
     let mut found = Vec::new();
+    let mut ambiguous = Vec::new();
     let mut first = None;
     for (commit, message) in messages {
         for issue in crate::trailers::check_contribution(message) {
             if issue.kind != "single-participant" {
+                continue;
+            }
+            let sharing = contributors_at(&issue.value);
+            if sharing > 1 {
+                ambiguous.push(format!(
+                    "{commit}: {}: {} ({sharing} recorded contributors share this coordinate)",
+                    issue.key, issue.value
+                ));
                 continue;
             }
             first.get_or_insert(commit.as_str());
@@ -6486,7 +6503,23 @@ fn single_participant_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> 
             ));
         }
     }
-    let first = first?;
+    let ambiguity = (!ambiguous.is_empty()).then(|| {
+        format!(
+            "ambiguous role trailers: {}; the message alone cannot tell a team from one \
+             participant, so keep a line when another of them did that work, which the ledger \
+             records per session",
+            ambiguous.join("; ")
+        )
+    });
+    let Some(first) = first else {
+        return ambiguity.map(|detail| Advisory {
+            code: "single-participant-contribution-trailers",
+            detail,
+        });
+    };
+    let ambiguity = ambiguity
+        .map(|text| format!("; {text}"))
+        .unwrap_or_default();
     Some(Advisory {
         code: "single-participant-contribution-trailers",
         detail: format!(
@@ -6495,7 +6528,7 @@ fn single_participant_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> 
              before integration run `arc history rewrite trailers --from {first} --edits <file>`, \
              where <file> opens with `# arc-trailer-edits/1` and holds, for each line named \
              above, `<commit>\\tdrop\\t<exact line>` to omit it; dropping trailers with \
-             --edits requires a fresh snapshot and approval or declared debt",
+             --edits requires a fresh snapshot and approval or declared debt{ambiguity}",
             found.join("; ")
         ),
     })
@@ -6650,7 +6683,8 @@ mod tests {
                     .to_vec(),
             ),
         ];
-        let advisory = single_participant_role_trailers_advisory(&messages).unwrap();
+        let solo = |_: &str| 1;
+        let advisory = single_participant_role_trailers_advisory(&messages, solo).unwrap();
         assert_eq!(advisory.code, "single-participant-contribution-trailers");
         assert!(
             advisory.detail.contains("c2: Planned-by: claude:lead#high"),
@@ -6667,7 +6701,19 @@ mod tests {
         assert!(advisory.detail.contains("--from c2 --edits <file>"));
         assert!(advisory.detail.contains("arc-trailer-edits/1"));
         assert!(!advisory.detail.contains("c1"), "{}", advisory.detail);
-        assert!(single_participant_role_trailers_advisory(&messages[..1]).is_none());
+        assert!(single_participant_role_trailers_advisory(&messages[..1], solo).is_none());
+
+        // Several recorded sessions at one coordinate: ambiguous, no remedy.
+        let shared = single_participant_role_trailers_advisory(&messages, |_| 4).unwrap();
+        assert_eq!(shared.code, "single-participant-contribution-trailers");
+        assert!(
+            shared
+                .detail
+                .contains("4 recorded contributors share this coordinate"),
+            "{}",
+            shared.detail
+        );
+        assert!(!shared.detail.contains("--edits"), "{}", shared.detail);
     }
 
     #[test]

@@ -23,7 +23,8 @@ SCHEMAS
     `arc-audit-packet/1` arc list --debt --packet
     `arc-check/4` arc check --json
     `arc-inbox/11` arc catchup --json
-    `arc-catchup/12` arc catchup --json; git_health, opt. t3_delegates
+    `arc-catchup/12` arc catchup --json; git_health, opt. t3_delegates;
+      `worktrees.changes[]` opt. `dirty_files`, `untracked_files`
     `arc-journal-catchup/9` arc catchup --journal --json
     `arc-resume/8` arc catchup <change> --json
     `arc-startup/1` + `arc-observation/1` arc catchup --startup --json

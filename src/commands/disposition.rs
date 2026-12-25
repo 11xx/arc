@@ -211,7 +211,7 @@ impl<'a> GitCache<'a> {
         if !path.is_dir() {
             return false;
         }
-        matches!(gitio::worktree_dirt(path), Ok((dirty, untracked)) if dirty > 0 || untracked > 0)
+        matches!(gitio::is_clean(path), Ok(false))
     }
 
     fn changed_paths(&mut self, base: &str, head: &str) -> Option<Vec<String>> {
@@ -438,10 +438,9 @@ fn evaluate_change(
     let (target_path_overlap, range_diff_hint, cherry_absorbed_commits, cherry_unique_commits) =
         match (drifted, target_head.as_deref(), active_head.as_deref()) {
             (true, Some(target), Some(head)) if head != effective_base => {
-                let target_paths = cache
-                    .changed_paths(&effective_base, target)
-                    .unwrap_or_default();
-                let overlap = intersect_paths(&change_paths, &target_paths, MAX_OVERLAP_PATHS);
+                let read = cache.changed_paths(&effective_base, target);
+                let target_paths = read.as_deref().unwrap_or_default();
+                let overlap = intersect_paths(&change_paths, target_paths, MAX_OVERLAP_PATHS);
                 let hint = format!(
                     "git range-diff {}..{} {}..{} (or arc rebase {})",
                     short_rev(&effective_base),
@@ -450,7 +449,13 @@ fn evaluate_change(
                     short_rev(target),
                     state.change_id
                 );
-                let (absorbed, unique) = match cache.cherry_counts(target, head) {
+                // A commit the target absorbed changed a path the target
+                // changed, so without one there is nothing to compare.
+                let comparable = !overlap.is_empty() || read.is_none();
+                let counts = comparable
+                    .then(|| cache.cherry_counts(target, head))
+                    .flatten();
+                let (absorbed, unique) = match counts {
                     Some((absorbed, unique)) if absorbed > 0 => (Some(absorbed), Some(unique)),
                     _ => (None, None),
                 };

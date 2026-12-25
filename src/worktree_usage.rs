@@ -64,6 +64,13 @@ pub struct WorktreeUsage {
     pub owners: Vec<WorktreeOwner>,
     pub path: String,
     pub bytes: Option<u64>,
+    /// Uncommitted and untracked entries in this checkout, as `git status`
+    /// lists them. Work here is in no patchset, so the change's own rows
+    /// cannot show it. Absent when the reader did not ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untracked_files: Option<usize>,
 }
 
 /// One fork's checkout and what it occupies, named by the slug the fork
@@ -340,6 +347,8 @@ pub fn measure(
             owners,
             path,
             bytes,
+            dirty_files: None,
+            untracked_files: None,
         });
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
