@@ -326,12 +326,13 @@ pub(crate) fn bounded_output(command: &mut Command) -> std::io::Result<Output> {
     let Some(deadline) = COMMAND_DEADLINE.get() else {
         return command.output();
     };
+    let _answers = answers::command_scope(command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let group = crate::process_group::OwnedGroup::adopt(command.spawn()?);
+    let group = crate::process_group::OwnedGroup::adopt_readonly(command.spawn()?);
     wait_for_output(group, deadline, None)
         .map(|(output, _)| output)
         .map_err(|error| std::io::Error::other(format!("{error:#}")))
@@ -1865,7 +1866,7 @@ fn hash_object(cwd: &Path, kind: &str, object: &[u8]) -> Result<String> {
 /// Git with `input` on its standard input, answering with its standard
 /// output. The editor pins every other Git call here gets apply to these too.
 #[track_caller]
-fn git_piped(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn git_piped(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     let mut command = git_command_for(cwd);
     command.current_dir(cwd);
@@ -2027,7 +2028,7 @@ fn piped_output_with(
     let writer = thread::spawn(move || crate::process_group::write_input(&mut stdin, &input));
     let (out, written) = match deadline {
         Some(deadline) => wait_for_output(
-            crate::process_group::OwnedGroup::adopt(child),
+            crate::process_group::OwnedGroup::adopt_readonly(child),
             deadline,
             Some(writer),
         ),
@@ -7429,5 +7430,49 @@ mod tests {
         assert!(regular_blob_bytes(&root, &head, "absent.txt")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn with_deadline_readonly_git_preserves_answer_cache() {
+        if !shared_read_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fixture(&tmp, &[]);
+        let head_oid = rev_parse(&root, "HEAD").unwrap();
+        let expected_common = common_dir(&root).unwrap();
+
+        let deadline = Some(Instant::now() + Duration::from_secs(30));
+        with_deadline(deadline, || {
+            // Execute an uncached read-only query under deadline and ensure it
+            // neither wipes previously cached immutable/mutable answers nor
+            // defeats caching of its own answer.
+            let observed_branch = branch_head(&root, "master")?;
+            assert_eq!(observed_branch, head_oid);
+
+            let before_cached = processes();
+            assert_eq!(common_dir(&root)?, expected_common);
+            assert_eq!(rev_parse(&root, "HEAD")?, head_oid);
+            assert_eq!(branch_head(&root, "master")?, head_oid);
+            assert_eq!(
+                processes(),
+                before_cached,
+                "deadline-bound read-only Git queries must reuse cached answers"
+            );
+
+            // A mutating Git command under deadline still expires mutable answers
+            // while keeping immutable answers intact.
+            create_branch(&root, "deadline-side", &head_oid)?;
+            assert_eq!(branch_head(&root, "deadline-side")?, head_oid);
+            let before_immutable = processes();
+            assert_eq!(common_dir(&root)?, expected_common);
+            assert_eq!(
+                processes(),
+                before_immutable,
+                "immutable answers survive mutating Git commands under deadline"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 }

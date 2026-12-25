@@ -440,6 +440,7 @@ pub fn forge_observe(
     };
     crate::forge_observation::validate_projection(&payload, &st.forge)?;
     ensure_append_allowed(&st, &payload)?;
+    ctx.ensure_declared_actor(&store)?;
     // Verified bytes land before the event that cites them, and a refusal in
     // either step leaves the other unwritten.
     let planned = plan_materialization(&document, custody_dir)?;
@@ -680,4 +681,128 @@ pub fn forge_pr_state(
         "recorded",
         json,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(cwd: PathBuf, actor_source: ActorSource) -> Ctx {
+        Ctx {
+            cwd,
+            reads_only: false,
+            actor: "alice".into(),
+            actor_source,
+            operator: None,
+            fallback_announced: std::sync::atomic::AtomicBool::new(false),
+            harness: None,
+            session: None,
+            session_link: None,
+            model: None,
+            model_source: None,
+            invoker_attribution: Default::default(),
+            subagent_diagnostic: Default::default(),
+            subagent_warning_announced: Default::default(),
+            model_attribution: Default::default(),
+            model_unavailable_announced: Default::default(),
+            on_behalf_of: None,
+            for_partner_repo: false,
+            ignored_cross_repo_lands_with: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn forge_observe_refuses_undeclared_actor_before_publishing_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        gitio::git(&root, &["init", "-b", "master"]).unwrap();
+        gitio::git(&root, &["config", "user.name", "Alice"]).unwrap();
+        gitio::git(&root, &["config", "user.email", "alice@arc-fixture.dev"]).unwrap();
+        gitio::git(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::create_dir_all(root.join(".arc")).unwrap();
+        std::fs::write(
+            root.join(".arc/policy.toml"),
+            "[policy]\nrequire_declared_actor = true\n",
+        )
+        .unwrap();
+        gitio::git(&root, &["add", ".arc/policy.toml"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "init"]).unwrap();
+        let base = gitio::head(&root).unwrap();
+
+        let declared = test_ctx(root.clone(), ActorSource::Flag);
+        let store = declared.store().unwrap();
+        let change_id = "chg-forge-observe-actor";
+        let opened_payload: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "forge-observe-actor",
+            "title": "Observe actor gate",
+            "branch": "arc/forge-observe-actor",
+            "target_branch": "master",
+            "base": base,
+            "profile": "forge"
+        }))
+        .unwrap();
+        let mut opened = declared.event(&store, change_id, opened_payload).unwrap();
+        store.append_local_event(&mut opened).unwrap();
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "number": 42,
+            "id": "PR_42",
+            "url": "https://github.com/acme/widget/pull/42",
+            "state": "OPEN",
+            "title": "Observe check",
+            "body": "Body",
+            "baseRefName": "master",
+            "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "headRefName": "arc/forge-observe-actor",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "comments": [
+                { "id": "IC_1", "author": { "login": "bob" }, "body": "hello" }
+            ]
+        }))
+        .unwrap();
+        let built = crate::forge_ingest::build_observation(
+            &payload,
+            "pr.json",
+            None,
+            None,
+            None,
+            crate::forge_ingest::InputFormat::Auto,
+            &crate::forge_ingest::IngestOverrides::default(),
+            &[],
+        )
+        .unwrap();
+        let obs_path = dir.path().join("obs.json");
+        std::fs::write(&obs_path, serde_json::to_vec(&built.document).unwrap()).unwrap();
+        let custody_src = dir.path().join("custody-src");
+        let custody_sha_dir = custody_src.join("sha256");
+        std::fs::create_dir_all(&custody_sha_dir).unwrap();
+        for (sha, bytes) in &built.blobs {
+            std::fs::write(custody_sha_dir.join(sha), bytes).unwrap();
+        }
+
+        let assumed = test_ctx(root.clone(), ActorSource::GitFallback);
+        let err = forge_observe(
+            &assumed,
+            change_id,
+            obs_path.to_str().unwrap(),
+            Some(custody_src.to_str().unwrap()),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("actor") || err.to_string().contains("declared"),
+            "unexpected error: {err:#}"
+        );
+        let custody_objects = store.root.join("custody/sha256");
+        let leaked = std::fs::read_dir(&custody_objects)
+            .ok()
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(
+            leaked, 0,
+            "custody files must not be published on actor refusal"
+        );
+    }
 }

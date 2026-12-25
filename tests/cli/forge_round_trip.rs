@@ -164,7 +164,7 @@ fn empty_session_actors_refuse_forge_participants_before_writes() {
 #[test]
 fn forge_disclosure_binds_actual_outgoing_bytes_and_readback() {
     let (repo, id) = setup();
-    let body = "Review\nAuthor: codex:review-model#high · Review cost: unmeasured.";
+    let body = "Review\nAuthor: codex:review-model#high; Review cost: unmeasured.";
     let observation = observe(&repo, &id, "read-1", "g1", body, None);
     let doc = disclosure(
         &id,
@@ -178,7 +178,7 @@ fn forge_disclosure_binds_actual_outgoing_bytes_and_readback() {
         )])),
     );
     assert!(stdout(&mut declare(&repo, &id, &doc))
-        .contains("Author: codex:review-model#high · Review cost: unmeasured."));
+        .contains("Author: codex:review-model#high; Review cost: unmeasured."));
     let st = state(&repo, &id);
     assert_eq!(
         st["round_trip"]["disclosures"][0]["outgoing"]["sha256"],
@@ -218,7 +218,7 @@ fn forge_disclosure_binds_actual_outgoing_bytes_and_readback() {
 fn compact_provenance_material_authors_roles_act_coordinates_and_edit_lineage() {
     let (repo, id) = setup();
     let body =
-        "Synthesis\nAuthors: codex:first-model#high, codex:second-model · Review cost: unmeasured.";
+        "Synthesis\nAuthors: codex:first-model#high, codex:second-model; Review cost: unmeasured.";
     let obs = observe(&repo, &id, "read-1", "g1", body, None);
     let authors = vec![
         author(Some("first-model"), Some("high"), "act-1"),
@@ -226,13 +226,13 @@ fn compact_provenance_material_authors_roles_act_coordinates_and_edit_lineage() 
     ];
     let doc = disclosure(&id, &obs, "g1", body, Some(comment(authors.clone())));
     let output = stdout(&mut declare(&repo, &id, &doc));
-    assert!(output.contains(
-        "Authors: codex:first-model#high, codex:second-model · Review cost: unmeasured."
-    ));
+    assert!(output
+        .contains("Authors: codex:first-model#high, codex:second-model; Review cost: unmeasured."));
     for excluded in ["other-model", "implementation-model", "quoted-model", "$0"] {
         assert!(!output.contains(excluded));
     }
-    let edited_body = "Correction\nAuthors: codex:first-model#high, codex:second-model · Review cost: unmeasured.";
+    let edited_body =
+        "Correction\nAuthors: codex:first-model#high, codex:second-model; Review cost: unmeasured.";
     let edited_obs = observe(&repo, &id, "read-2", "g2", edited_body, Some("g1"));
     let mut edited = disclosure(&id, &edited_obs, "g2", edited_body, Some(comment(authors)));
     edited["disclosure_id"] = json!("disclosure-2");
@@ -261,7 +261,7 @@ fn compact_provenance_material_authors_roles_act_coordinates_and_edit_lineage() 
 #[test]
 fn compact_provenance_absent_frontier_cost_and_model_degrade_independently() {
     let (repo, id) = setup();
-    let body = "Review\nAuthor: model not recorded · Review cost: unmeasured.";
+    let body = "Review\nAuthor: model not recorded; Review cost: unmeasured.";
     let obs = observe(&repo, &id, "read-1", "g1", body, None);
     let mut provenance = comment(vec![author(None, None, "act-1")]);
     provenance
@@ -270,7 +270,7 @@ fn compact_provenance_absent_frontier_cost_and_model_degrade_independently() {
         .remove("source_frontiers");
     let mut doc = disclosure(&id, &obs, "g1", body, Some(provenance));
     assert!(stdout(&mut declare(&repo, &id, &doc))
-        .contains("Author: model not recorded · Review cost: unmeasured."));
+        .contains("Author: model not recorded; Review cost: unmeasured."));
     let before = event_count(&repo, &id);
     doc["disclosure_id"] = json!("implementation-cost");
     doc["comment"]["cost"] = json!({"reference":"opaque-cost","as_of":"cost-observation-1","scope":"implementation","basis":"list-estimate","coverage":"partial","source_frontier":["usage-1"]});
@@ -759,7 +759,7 @@ fn disclosure_repository_ledger_source_exports_without_a_fake_related_change() {
 #[test]
 fn compact_provenance_unestablished_model_and_human_authorship_are_distinct() {
     let (repo, id) = setup();
-    let body = "Review\nAuthor: model not recorded · Review cost: unmeasured.";
+    let body = "Review\nAuthor: model not recorded; Review cost: unmeasured.";
     let observation = observe(&repo, &id, "read-1", "g1", body, None);
     let mut unestablished = author(Some("review-model"), None, "act-1");
     unestablished["model_observation"] = Value::Null;
@@ -771,10 +771,10 @@ fn compact_provenance_unestablished_model_and_human_authorship_are_distinct() {
         Some(comment(vec![unestablished])),
     );
     let output = stdout(&mut declare(&repo, &id, &doc));
-    assert!(output.contains("Author: model not recorded · Review cost: unmeasured."));
+    assert!(output.contains("Author: model not recorded; Review cost: unmeasured."));
     assert!(!output.contains("review-model"));
     let (human_repo, human_id) = setup();
-    let human_body = "Review\nAuthor: Review Writer · Review cost: unmeasured.";
+    let human_body = "Review\nAuthor: Review Writer; Review cost: unmeasured.";
     let human_observation = observe(&human_repo, &human_id, "read-1", "g1", human_body, None);
     let mut human = author(None, None, "human-act");
     human["name"] = json!("Review Writer");
@@ -786,7 +786,7 @@ fn compact_provenance_unestablished_model_and_human_authorship_are_distinct() {
         Some(comment(vec![human])),
     );
     assert!(stdout(&mut declare(&human_repo, &human_id, &doc))
-        .contains("Author: Review Writer · Review cost: unmeasured."));
+        .contains("Author: Review Writer; Review cost: unmeasured."));
 }
 
 #[test]

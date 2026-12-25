@@ -1388,7 +1388,7 @@ fn authority_state(
         }
     }
     let mut offers_by_parent = BTreeMap::<&str, &ReplicaEvent>::new();
-    for (offer_id, event) in &offers {
+    for event in offers.values() {
         let (payload_id, parent_id) = match &event.payload {
             ReplicaPayload::AuthorityOffered {
                 offer_id,
@@ -1403,7 +1403,7 @@ fn authority_state(
         {
             bail!("replica project contains competing offers from one authority state");
         }
-        if payload_id != offer_id {
+        if payload_id != &event.event_id {
             bail!("authority offer ID does not match its event ID");
         }
     }
@@ -1502,17 +1502,17 @@ fn authority_state(
             ReplicaPayload::AuthorityOffered { offer_id, .. } => offer_id,
             _ => unreachable!("offers_by_parent contains only authority offers"),
         };
-        if let Some(request) = requests.get(offer_id.as_str()) {
+        reclaim_request = requests.get(offer_id.as_str()).map(|request| {
             let reason = match &request.payload {
                 ReplicaPayload::AuthorityReclaimRequested { reason, .. } => reason.clone(),
                 _ => unreachable!("requests contains only reclaim request events"),
             };
-            reclaim_request = Some(AuthorityReclaim {
+            AuthorityReclaim {
                 offer_id: offer_id.clone(),
                 from: offer.actor.clone(),
                 reason,
-            });
-        }
+            }
+        });
         if let Some(confirmed) = confirmations.get(offer_id.as_str()) {
             reclaim_request = None;
             holder_id = offer.actor.repository_id.clone();
@@ -2066,5 +2066,148 @@ mod authority_tests {
             .unwrap_err()
             .to_string()
             .contains("legacy authority reclaim"));
+    }
+
+    #[test]
+    fn authority_offer_with_mismatched_offer_id_is_rejected() {
+        let origin = ReplicaIdentity {
+            name: "origin".into(),
+            repository_id: "origin-id".into(),
+        };
+        let peer = ReplicaIdentity {
+            name: "peer".into(),
+            repository_id: "peer-id".into(),
+        };
+        let events = vec![
+            event("initial", &origin, ReplicaPayload::Initialized),
+            event(
+                "pair-peer",
+                &origin,
+                ReplicaPayload::Paired { peer: peer.clone() },
+            ),
+            event(
+                "offer-event-1",
+                &origin,
+                ReplicaPayload::AuthorityOffered {
+                    offer_id: "different-offer-id".into(),
+                    to: peer,
+                    parent_event_id: "initial".into(),
+                },
+            ),
+        ];
+        let err = snapshot(&events, &origin.repository_id).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("authority offer ID does not match its event ID"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn reclaim_request_does_not_leak_across_forwarded_authority_grants() {
+        let origin = ReplicaIdentity {
+            name: "origin".into(),
+            repository_id: "origin-id".into(),
+        };
+        let peer = ReplicaIdentity {
+            name: "peer".into(),
+            repository_id: "peer-id".into(),
+        };
+        let successor = ReplicaIdentity {
+            name: "successor".into(),
+            repository_id: "successor-id".into(),
+        };
+        let mut events = vec![
+            event("initial", &origin, ReplicaPayload::Initialized),
+            event(
+                "pair-peer",
+                &origin,
+                ReplicaPayload::Paired { peer: peer.clone() },
+            ),
+            event(
+                "pair-successor",
+                &origin,
+                ReplicaPayload::Paired {
+                    peer: successor.clone(),
+                },
+            ),
+            event(
+                "first-offer",
+                &origin,
+                ReplicaPayload::AuthorityOffered {
+                    offer_id: "first-offer".into(),
+                    to: peer.clone(),
+                    parent_event_id: "initial".into(),
+                },
+            ),
+            event(
+                "first-acquire",
+                &peer,
+                ReplicaPayload::AuthorityAcquired {
+                    offer_id: "first-offer".into(),
+                },
+            ),
+            event(
+                "first-reclaim",
+                &origin,
+                ReplicaPayload::AuthorityReclaimRequested {
+                    offer_id: "first-offer".into(),
+                    reason: "origin wants authority back".into(),
+                },
+            ),
+        ];
+
+        // While peer still holds the first grant, the reclaim request applies.
+        let before_forward = snapshot(&events, &peer.repository_id).unwrap().unwrap();
+        assert_eq!(
+            before_forward
+                .authority
+                .reclaim_request
+                .as_ref()
+                .map(|r| r.offer_id.as_str()),
+            Some("first-offer")
+        );
+
+        // Once peer forwards authority to successor, the superseded offer's
+        // reclaim request must not leak onto the in-flight offer.
+        events.push(event(
+            "second-offer",
+            &peer,
+            ReplicaPayload::AuthorityOffered {
+                offer_id: "second-offer".into(),
+                to: successor.clone(),
+                parent_event_id: "first-acquire".into(),
+            },
+        ));
+        let in_flight = snapshot(&events, &successor.repository_id)
+            .unwrap()
+            .unwrap();
+        assert!(in_flight.authority.offer_in_flight.is_some());
+        assert!(
+            in_flight.authority.reclaim_request.is_none(),
+            "stale reclaim leaked onto forwarded offer in flight: {:?}",
+            in_flight.authority.reclaim_request
+        );
+
+        // Nor may it leak once successor acquires the forwarded grant.
+        events.push(event(
+            "second-acquire",
+            &successor,
+            ReplicaPayload::AuthorityAcquired {
+                offer_id: "second-offer".into(),
+            },
+        ));
+        let acquired = snapshot(&events, &successor.repository_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            acquired.authority.holder.as_ref().map(|h| h.name.as_str()),
+            Some("successor")
+        );
+        assert!(
+            acquired.authority.reclaim_request.is_none(),
+            "stale reclaim leaked onto forwarded holder: {:?}",
+            acquired.authority.reclaim_request
+        );
     }
 }

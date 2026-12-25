@@ -810,7 +810,7 @@ pub fn render(view: &Value) -> String {
                     .collect();
                 let _ = writeln!(
                     text,
-                    "  - {fid} [{blocking}{severity}] {summary} — sources: {}",
+                    "  - {fid} [{blocking}{severity}] {summary}, sources: {}",
                     sources.join(", ")
                 );
             }
@@ -1152,4 +1152,48 @@ fn base64(bytes: &[u8]) -> String {
         });
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_bound_findings_avoids_em_dash() {
+        let view = json!({
+            "change_id": "chg-1",
+            "slug": "demo",
+            "profile": "forge",
+            "observations": [],
+            "links": [],
+            "checks": [],
+            "pr_states": [],
+            "verdicts": [],
+            "findings": {
+                "f-1": {
+                    "blocking": true,
+                    "severity": "major",
+                    "summary": "missing null check",
+                    "forge_sources": [
+                        { "observation_id": "obs-1", "generation_id": "gen-1" }
+                    ]
+                }
+            },
+            "deliveries": [],
+            "disclosures": [],
+            "round_trip": {
+                "origins": [],
+                "disclosure_availability": []
+            },
+            "source_availability": [],
+            "byte_references": [],
+            "workflow": {}
+        });
+        let rendered = render(&view);
+        assert!(
+            rendered.contains("  - f-1 [blocking/major] missing null check, sources: obs-1:gen-1"),
+            "unexpected rendered output:\n{rendered}"
+        );
+        assert!(!rendered.contains('\u{2014}'));
+    }
 }

@@ -420,7 +420,7 @@ pub fn events(ctx: &Ctx, args: EventsArgs<'_>) -> Result<()> {
                 )
             })
         {
-            tagged = Some(resolve_tagged(ctx, &tags)?.into_iter().collect());
+            tagged = Some(matching_tagged(&store, &tags)?.into_iter().collect());
         }
         let mut out = std::io::stdout().lock();
         for (event_id, value) in raw_events {
@@ -670,20 +670,31 @@ fn watch_artifact(
     }
     let deadline = timeout_secs.map(|timeout| Instant::now() + Duration::from_secs(timeout));
     let dir = crate::journal::resolve_dir(&ctx.cwd)?;
-    let claim_id = loop {
+    let result = gitio::with_deadline(deadline, || loop {
+        gitio::forget_answers();
         let (stalled, expires) = crate::journal::artifact_claim_watch(ctx, file)?;
         if let Some(claim_id) = stalled {
-            break Some(claim_id);
+            return Ok(Some(claim_id));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break None;
+            return Ok(None);
         }
         let due = earlier(deadline, expires.map(clock_deadline));
+        gitio::close_object_readers();
         follower.wait(due, |line| journal_notice(line, &dir))?;
-    };
-    let Some(claim_id) = claim_id else {
-        report_timeout(until, json)?;
-        return Ok(2);
+        crate::journal::forget_projections();
+    });
+    let claim_id = match result {
+        Ok(Some(claim_id)) => claim_id,
+        Ok(None) => {
+            report_timeout(until, json)?;
+            return Ok(2);
+        }
+        Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+            report_timeout(until, json)?;
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
     };
     let value = serde_json::json!({
         "schema": WATCH_SCHEMA,
@@ -751,7 +762,8 @@ fn watch_series(
     }
     let deadline = timeout_secs.map(|timeout| Instant::now() + Duration::from_secs(timeout));
     let mut marked = false;
-    let reached = loop {
+    let result = gitio::with_deadline(deadline, || loop {
+        gitio::forget_answers();
         let report = super::progress::reader::build(ctx, Some(series_name), false)?;
         let Some(series) = report.series.first() else {
             bail!("series {series_name:?} disappeared");
@@ -811,14 +823,14 @@ fn watch_series(
             }
         }
         if let Some(value) = hit {
-            break Some(value);
+            return Ok(Some(value));
         }
         if !marked {
             mark_evaluated_unreached();
             marked = true;
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break None;
+            return Ok(None);
         }
         // When watching for `item-ready`, also wake when the earliest live
         // pre-change claim expires so a quiet watch notices claim expiry
@@ -840,13 +852,23 @@ fn watch_series(
             deadline,
             claim_expiry.map(|at| clock_deadline(at) + Duration::from_millis(25)),
         );
+        gitio::close_object_readers();
         // Wake on any workspace feed notice (journal or ledger write in this
         // or a referenced project) or when the earliest claim expires.
         let _ = follower.wait(due, |line| !line.trim_ascii().is_empty())?;
-    };
-    let Some(value) = reached else {
-        report_timeout(until, json)?;
-        return Ok(2);
+        crate::journal::forget_projections();
+    });
+    let value = match result {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            report_timeout(until, json)?;
+            return Ok(2);
+        }
+        Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+            report_timeout(until, json)?;
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
     };
     if json {
         println!("{}", serde_json::to_string(&value)?);
@@ -884,14 +906,18 @@ impl WatchSelection {
     }
 }
 
-fn resolve_tagged(ctx: &Ctx, tags: &[String]) -> Result<Vec<String>> {
-    let store = ctx.store()?;
+fn matching_tagged(store: &Store, tags: &[String]) -> Result<Vec<String>> {
     let states = store.readable_states()?;
-    let selected = states
+    Ok(states
         .values()
         .filter(|state| tags.iter().all(|tag| state.tags.contains(tag)))
         .map(|state| state.change_id.clone())
-        .collect::<Vec<_>>();
+        .collect())
+}
+
+fn resolve_tagged(ctx: &Ctx, tags: &[String]) -> Result<Vec<String>> {
+    let store = ctx.store()?;
+    let selected = matching_tagged(&store, tags)?;
     if selected.is_empty() {
         bail!("no changes match tags {}", tags.join(", "));
     }
@@ -1279,41 +1305,17 @@ fn watch_reached(
         // this wait; its reason is carried into the diagnostic for the caller.
         WatchUntil::Approved => {
             // Authority is necessary and not sufficient: an approval the
-            // repository's policy refuses — a self-approval where one is
-            // forbidden, or one resting on an identity arc assumed — is a
-            // verdict `check` will not integrate on. The status layer already
-            // decides that, so read its answer instead of asking a narrower
-            // question here and reporting reached on a change that cannot
-            // merge.
+            // repository's policy or an external decision refuses is one
+            // `check` will not integrate on, while an eligible external
+            // approval satisfies it. Read `has_valid_approval` from the
+            // status layer so `watch --until approved` agrees with `check`.
             let report = ctx.report(store, state)?;
-            report
-                .verdict
-                .as_ref()
-                .filter(|verdict| verdict.valid_for_current_head)
-                .filter(|verdict| verdict.verdict == Verdict::Approved)
-                .and_then(|verdict| {
-                    state
-                        .latest_verdict()
-                        .filter(|authoritative| authoritative.patchset_id == verdict.patchset_id)
-                        .map(|authoritative| WatchReached {
-                            event_id: Some(authoritative.event_id.clone()),
-                            provisional: authoritative.provisional.clone(),
-                            stall: None,
-                        })
-                })
+            approved_reached(&report, state)
         }
-        WatchUntil::GatesGreen => ctx
-            .report(store, state)?
-            .gates
-            .iter()
-            // No required gates is already the universal predicate: no
-            // required gate is ungreen, so the condition is satisfied.
-            .all(|gate| gate.green_at_head)
-            .then_some(WatchReached {
-                event_id: None,
-                provisional: None,
-                stall: None,
-            }),
+        WatchUntil::GatesGreen => {
+            let report = ctx.report(store, state)?;
+            gates_green_reached(&report)
+        }
         WatchUntil::Ready => ctx
             .report(store, state)?
             .integrate_ready()
@@ -1356,9 +1358,311 @@ fn watch_reached(
     })
 }
 
+fn approved_reached(report: &status::StatusReport, state: &ChangeState) -> Option<WatchReached> {
+    if !report.has_valid_approval {
+        return None;
+    }
+    if let Some(local) = report
+        .verdict
+        .as_ref()
+        .filter(|verdict| verdict.valid_for_current_head && verdict.verdict == Verdict::Approved)
+        .and_then(|verdict| {
+            state
+                .latest_verdict()
+                .filter(|authoritative| authoritative.patchset_id == verdict.patchset_id)
+                .map(|authoritative| WatchReached {
+                    event_id: Some(authoritative.event_id.clone()),
+                    provisional: authoritative.provisional.clone(),
+                    stall: None,
+                })
+        })
+    {
+        return Some(local);
+    }
+    let event_id = report
+        .external_verdicts
+        .iter()
+        .find(|external| external.gates_current_head)
+        .map(|external| external.event_id.clone());
+    Some(WatchReached {
+        event_id,
+        provisional: None,
+        stall: None,
+    })
+}
+
+fn gates_green_reached(report: &status::StatusReport) -> Option<WatchReached> {
+    let target_unreadable = report
+        .blockers()
+        .contains(&status::Blocker::TargetUnreadable);
+    let green = !target_unreadable
+        && report.budget_errors.is_empty()
+        && report.gate_declaration_errors.is_empty()
+        && report.gates.iter().all(|gate| gate.green_at_head);
+    green.then_some(WatchReached {
+        event_id: None,
+        provisional: None,
+        stall: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_event(id: &str, actor: &str, payload: serde_json::Value) -> Event {
+        let mut obj = serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": id,
+            "repository_id": "repo",
+            "change_id": "chg",
+            "actor": actor,
+            "created_at": "2026-10-01T00:00:00Z",
+        });
+        obj.as_object_mut()
+            .unwrap()
+            .extend(payload.as_object().unwrap().clone());
+        serde_json::from_value(obj).unwrap()
+    }
+
+    fn report_for_policy(
+        state: &ChangeState,
+        target_unreadable: bool,
+        forbid_self_approval: bool,
+    ) -> status::StatusReport {
+        let mut policy = crate::policy::PolicyFile::default();
+        policy.policy.forbid_self_approval = forbid_self_approval;
+        status::build_as_of(
+            state,
+            &crate::gates::GatesFile::default(),
+            &policy,
+            target_unreadable,
+            status::BlockerStatus {
+                schema: status::BLOCKER_STATUS_SCHEMA,
+                blocked: false,
+                blockers_ready: Vec::new(),
+            },
+            Vec::new(),
+            chrono::Utc::now(),
+            Some(Path::new(".")),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn report_for(state: &ChangeState, target_unreadable: bool) -> status::StatusReport {
+        report_for_policy(state, target_unreadable, true)
+    }
+
+    #[test]
+    fn approved_watch_respects_external_refusal_and_external_approval() {
+        let base_rev = "1111111111111111111111111111111111111111";
+        let head_rev = "2222222222222222222222222222222222222222";
+        let opened = test_event(
+            "01J00000000000000000000001",
+            "author",
+            serde_json::json!({
+                "event_type": "change-opened",
+                "slug": "demo",
+                "title": "Demo",
+                "profile": "local",
+                "target_branch": "master",
+                "branch": "arc/demo",
+                "base": base_rev,
+            }),
+        );
+        let patchset = test_event(
+            "01J00000000000000000000002",
+            "author",
+            serde_json::json!({
+                "event_type": "patchset-added",
+                "patchset_id": "ps-1",
+                "base": base_rev,
+                "head": head_rev,
+            }),
+        );
+        let local_approval = test_event(
+            "01J00000000000000000000003",
+            "reviewer",
+            serde_json::json!({
+                "event_type": "verdict-recorded",
+                "patchset_id": "ps-1",
+                "verdict": "approved",
+            }),
+        );
+
+        // Local approval without external refusal satisfies the watch.
+        let local_state =
+            state::reduce(&[opened.clone(), patchset.clone(), local_approval.clone()]).unwrap();
+        let local_report = report_for(&local_state, false);
+        assert!(local_report.has_valid_approval);
+        let local_hit = approved_reached(&local_report, &local_state).unwrap();
+        assert_eq!(
+            local_hit.event_id.as_deref(),
+            Some("01J00000000000000000000003")
+        );
+
+        // External changes-requested overrides local approval so watch must not fire.
+        let external_refusal = test_event(
+            "01J00000000000000000000004",
+            "bridge",
+            serde_json::json!({
+                "event_type": "external-verdict-recorded",
+                "revision": head_rev,
+                "verdict": "changes-requested",
+                "decided_by": "maintainer",
+                "reference": "pr-42",
+            }),
+        );
+        let refused_state = state::reduce(&[
+            opened.clone(),
+            patchset.clone(),
+            local_approval,
+            external_refusal,
+        ])
+        .unwrap();
+        let refused_report = report_for(&refused_state, false);
+        assert!(refused_report
+            .verdict
+            .as_ref()
+            .is_some_and(|v| v.valid_for_current_head));
+        assert!(!refused_report.has_valid_approval);
+        assert!(approved_reached(&refused_report, &refused_state).is_none());
+
+        // Valid external approval alone (no local verdict) satisfies the watch
+        // when policy accepts external approval without local corroboration,
+        // and does not fire when policy requires local review.
+        let external_approval = test_event(
+            "01J00000000000000000000005",
+            "bridge",
+            serde_json::json!({
+                "event_type": "external-verdict-recorded",
+                "revision": head_rev,
+                "verdict": "approved",
+                "decided_by": "maintainer",
+                "reference": "pr-43",
+            }),
+        );
+        let ext_state = state::reduce(&[opened, patchset, external_approval]).unwrap();
+        let ext_restricted = report_for_policy(&ext_state, false, true);
+        assert!(!ext_restricted.has_valid_approval);
+        assert!(approved_reached(&ext_restricted, &ext_state).is_none());
+
+        let ext_report = report_for_policy(&ext_state, false, false);
+        assert!(ext_report.verdict.is_none());
+        assert!(ext_report.has_valid_approval);
+        let ext_hit = approved_reached(&ext_report, &ext_state).unwrap();
+        assert_eq!(
+            ext_hit.event_id.as_deref(),
+            Some("01J00000000000000000000005")
+        );
+    }
+
+    #[test]
+    fn gates_green_watch_refuses_unreadable_target_and_declaration_or_budget_errors() {
+        let base_rev = "1111111111111111111111111111111111111111";
+        let opened = test_event(
+            "01J00000000000000000000001",
+            "author",
+            serde_json::json!({
+                "event_type": "change-opened",
+                "slug": "demo",
+                "title": "Demo",
+                "profile": "local",
+                "target_branch": "master",
+                "branch": "arc/demo",
+                "base": base_rev,
+            }),
+        );
+        let state = state::reduce(&[opened]).unwrap();
+
+        let unreadable = report_for(&state, true);
+        assert!(unreadable.gates.is_empty());
+        assert!(gates_green_reached(&unreadable).is_none());
+
+        let mut with_budget_err = report_for(&state, false);
+        assert!(gates_green_reached(&with_budget_err).is_some());
+        with_budget_err
+            .budget_errors
+            .push("invalid budget declaration".into());
+        assert!(gates_green_reached(&with_budget_err).is_none());
+
+        let mut with_decl_err = report_for(&state, false);
+        with_decl_err
+            .gate_declaration_errors
+            .push("invalid witness trailer".into());
+        assert!(gates_green_reached(&with_decl_err).is_none());
+    }
+
+    #[test]
+    fn matching_tagged_allows_empty_set_after_tag_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        gitio::git(&root, &["init", "-b", "master"]).unwrap();
+        gitio::git(&root, &["config", "user.name", "Alice"]).unwrap();
+        gitio::git(&root, &["config", "user.email", "alice@arc-fixture.dev"]).unwrap();
+        gitio::git(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        gitio::git(&root, &["add", "a.txt"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "init"]).unwrap();
+        let base = gitio::head(&root).unwrap();
+
+        let ctx = Ctx {
+            cwd: root.clone(),
+            reads_only: false,
+            actor: "alice".into(),
+            actor_source: ActorSource::Flag,
+            operator: None,
+            fallback_announced: std::sync::atomic::AtomicBool::new(false),
+            harness: None,
+            session: None,
+            session_link: None,
+            model: None,
+            model_source: None,
+            invoker_attribution: Default::default(),
+            subagent_diagnostic: Default::default(),
+            subagent_warning_announced: Default::default(),
+            model_attribution: Default::default(),
+            model_unavailable_announced: Default::default(),
+            on_behalf_of: None,
+            for_partner_repo: false,
+            ignored_cross_repo_lands_with: BTreeSet::new(),
+        };
+        let store = ctx.store().unwrap();
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "tagged-demo",
+            "title": "Tagged",
+            "profile": "local",
+            "target_branch": "master",
+            "branch": "arc/tagged-demo",
+            "base": base,
+            "tags": ["wave-1"]
+        }))
+        .unwrap();
+        let mut ev1 = ctx.event(&store, "chg-tagged", opened).unwrap();
+        store.append_local_event(&mut ev1).unwrap();
+        assert_eq!(
+            matching_tagged(&store, &["wave-1".into()]).unwrap(),
+            vec!["chg-tagged".to_string()]
+        );
+
+        let removed: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "metadata-updated",
+            "remove_tags": ["wave-1"]
+        }))
+        .unwrap();
+        let mut ev2 = ctx.event(&store, "chg-tagged", removed).unwrap();
+        store.append_local_event(&mut ev2).unwrap();
+        assert!(matching_tagged(&store, &["wave-1".into()])
+            .unwrap()
+            .is_empty());
+        assert!(resolve_tagged(&ctx, &["wave-1".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("no changes match tags"));
+    }
 
     /// Claim: followers default to thirty-second silent-write recovery, and
     /// debug fixture periods can only shorten it. Rejects a changed default

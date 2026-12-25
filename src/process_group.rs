@@ -105,44 +105,9 @@ pub(crate) struct OwnedGroup {
 }
 
 impl OwnedGroup {
-    /// Spawn `command`, which must lead its own process group.
-    pub(crate) fn spawn(command: &mut impl Counted) -> std::io::Result<Self> {
-        let _answers = crate::gitio::answers::WriteScope::project();
-        let mut group = Self::adopt(command.counted_spawn()?);
-        let receipt = command.confinement();
-        group.set_confinement(receipt.clone());
-        group.observation.timing.confinement = receipt.map(Box::new);
-        Ok(group)
-    }
-
-    /// Spawn a read-only external command in its own process group without
-    /// invalidating in-process Git read caches for concurrent readers.
-    pub(crate) fn spawn_readonly(command: &mut impl Counted) -> std::io::Result<Self> {
-        let mut group = Self {
-            _answers: None,
-            child: command.counted_spawn()?,
-            status: None,
-            report: None,
-            control: None,
-            reported: None,
-            report_bytes: Vec::new(),
-            report_eof: false,
-            observation: Default::default(),
-            confinement: None,
-            exclusive_finish: None,
-            exclusive_cancel_check: None,
-        };
-        let receipt = command.confinement();
-        group.set_confinement(receipt.clone());
-        group.observation.timing.confinement = receipt.map(Box::new);
-        Ok(group)
-    }
-
-    /// Hold `child`, spawned as the leader of its own process group and not
-    /// yet waited for.
-    pub(crate) fn adopt(child: Child) -> Self {
+    fn adopt_with(child: Child, answers: Option<crate::gitio::answers::WriteScope>) -> Self {
         Self {
-            _answers: Some(crate::gitio::answers::WriteScope::project()),
+            _answers: answers,
             child,
             status: None,
             report: None,
@@ -155,6 +120,34 @@ impl OwnedGroup {
             exclusive_finish: None,
             exclusive_cancel_check: None,
         }
+    }
+
+    /// Spawn `command`, which must lead its own process group.
+    pub(crate) fn spawn(command: &mut impl Counted) -> std::io::Result<Self> {
+        let answers = crate::gitio::answers::WriteScope::project();
+        let mut group = Self::adopt_with(command.counted_spawn()?, Some(answers));
+        let receipt = command.confinement();
+        group.set_confinement(receipt.clone());
+        group.observation.timing.confinement = receipt.map(Box::new);
+        Ok(group)
+    }
+
+    /// Spawn a read-only external command in its own process group without
+    /// invalidating in-process Git read caches for concurrent readers.
+    pub(crate) fn spawn_readonly(command: &mut impl Counted) -> std::io::Result<Self> {
+        let mut group = Self::adopt_readonly(command.counted_spawn()?);
+        let receipt = command.confinement();
+        group.set_confinement(receipt.clone());
+        group.observation.timing.confinement = receipt.map(Box::new);
+        Ok(group)
+    }
+
+    /// Hold a read-only `child`, spawned as the leader of its own process
+    /// group and not yet waited for, without invalidating in-process Git
+    /// read caches. Callers running mutating commands must hold their own
+    /// [`crate::gitio::answers::WriteScope`] across the child's lifetime.
+    pub(crate) fn adopt_readonly(child: Child) -> Self {
+        Self::adopt_with(child, None)
     }
 
     pub(crate) fn set_confinement(&mut self, receipt: Option<crate::confinement::Receipt>) {
@@ -609,5 +602,25 @@ mod tests {
                 assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
             },
         );
+    }
+
+    #[test]
+    fn adopt_readonly_preserves_process_group_reaping_without_write_scope() {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = Command::new("true");
+        command.process_group(0);
+        let mut group = OwnedGroup::adopt_readonly(command.spawn().unwrap());
+        assert!(group._answers.is_none());
+        let deadline = std::time::Instant::now() + test_support::HANG_BOUND;
+        while !group.leader_exited().unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not exit before bound"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let status = group.stop().unwrap();
+        assert!(status.success());
     }
 }

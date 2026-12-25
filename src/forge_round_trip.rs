@@ -453,7 +453,7 @@ impl CommentProvenance {
             None => "unmeasured".into(),
         };
         format!(
-            "{}: {authors} · Review cost: {cost}.",
+            "{}: {authors}; Review cost: {cost}.",
             if self.authors.len() > 1 {
                 "Authors"
             } else {
@@ -1141,4 +1141,79 @@ pub fn has_predecessor(payload: &Payload) -> bool {
             ..
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_line_avoids_middle_dots_and_formats_authors_and_cost() {
+        let single = CommentProvenance {
+            comment_id: "c-1".into(),
+            act_id: "act-1".into(),
+            authors: vec![CommentAuthor {
+                name: None,
+                harness: Some("codex".into()),
+                model: Some("review-model".into()),
+                effort: Some("high".into()),
+                act: "act-1".into(),
+                model_observation: Some("obs-1".into()),
+            }],
+            source_frontiers: Vec::new(),
+            source_statements: Vec::new(),
+            renderer_version: "r1".into(),
+            roles: Vec::new(),
+            cost: None,
+        };
+        let single_line = single.compact_line();
+        assert_eq!(
+            single_line,
+            "Author: codex:review-model#high; Review cost: unmeasured."
+        );
+        assert!(!single_line.contains('\u{00b7}'));
+        assert!(!single_line.contains('\u{2014}'));
+
+        let multi = CommentProvenance {
+            comment_id: "c-2".into(),
+            act_id: "act-2".into(),
+            authors: vec![
+                CommentAuthor {
+                    name: None,
+                    harness: Some("codex".into()),
+                    model: Some("first".into()),
+                    effort: Some("high".into()),
+                    act: "act-1".into(),
+                    model_observation: Some("obs-1".into()),
+                },
+                CommentAuthor {
+                    name: Some("Review Writer".into()),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    act: "act-2".into(),
+                    model_observation: None,
+                },
+            ],
+            source_frontiers: Vec::new(),
+            source_statements: vec!["stmt-1".into()],
+            renderer_version: "r1".into(),
+            roles: Vec::new(),
+            cost: Some(CostReference {
+                reference: "cost-1".into(),
+                as_of: "cost-observation-1".into(),
+                scope: "review-exchange".into(),
+                basis: "list-estimate".into(),
+                coverage: "partial".into(),
+                source_frontier: vec!["usage-1".into()],
+            }),
+        };
+        let multi_line = multi.compact_line();
+        assert_eq!(
+            multi_line,
+            "Authors: codex:first#high, Review Writer; Review cost: list-estimate as of cost-observation-1."
+        );
+        assert!(!multi_line.contains('\u{00b7}'));
+        assert!(!multi_line.contains('\u{2014}'));
+    }
 }

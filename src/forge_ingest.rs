@@ -646,10 +646,10 @@ pub fn build_observation(
                 return;
             }
         }
-        let mut unique_id = node_id;
+        let mut unique_id = node_id.clone();
         let mut suffix = 2usize;
         while seen_comment_nodes.contains_key(&unique_id) {
-            unique_id = format!("{unique_id}-{suffix}");
+            unique_id = format!("{node_id}-{suffix}");
             suffix += 1;
         }
         seen_comment_nodes.insert(unique_id.clone(), canonical.clone());
@@ -1111,11 +1111,21 @@ fn extract_pr_state(pr_obj: &Value) -> Result<(ForgePrState, Option<String>)> {
             .or_else(|| pr_obj.get("merged_at"))
             .is_some_and(|v| !v.is_null());
 
+    let draft_flag = pr_obj
+        .get("isDraft")
+        .or_else(|| pr_obj.get("draft"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let state = if merged_flag || raw_state.eq_ignore_ascii_case("merged") {
         ForgePrState::Merged
     } else if raw_state.eq_ignore_ascii_case("closed") {
         ForgePrState::Closed
-    } else if raw_state.eq_ignore_ascii_case("open") || raw_state.eq_ignore_ascii_case("draft") {
+    } else if raw_state.eq_ignore_ascii_case("draft")
+        || (raw_state.eq_ignore_ascii_case("open") && draft_flag)
+    {
+        ForgePrState::Draft
+    } else if raw_state.eq_ignore_ascii_case("open") {
         ForgePrState::Open
     } else {
         bail!("unrecognized pull request state {raw_state:?}");
@@ -1722,5 +1732,87 @@ mod tests {
                 count: 1,
             }
         );
+    }
+
+    #[test]
+    fn draft_pull_requests_map_to_draft_state() {
+        let gh_draft = json!({ "state": "OPEN", "isDraft": true });
+        assert_eq!(
+            extract_pr_state(&gh_draft).unwrap(),
+            (ForgePrState::Draft, None)
+        );
+
+        let rest_draft = json!({ "state": "open", "draft": true });
+        assert_eq!(
+            extract_pr_state(&rest_draft).unwrap(),
+            (ForgePrState::Draft, None)
+        );
+
+        let explicit_draft = json!({ "state": "draft" });
+        assert_eq!(
+            extract_pr_state(&explicit_draft).unwrap(),
+            (ForgePrState::Draft, None)
+        );
+
+        let ready_open = json!({ "state": "OPEN", "isDraft": false });
+        assert_eq!(
+            extract_pr_state(&ready_open).unwrap(),
+            (ForgePrState::Open, None)
+        );
+
+        let closed_draft = json!({ "state": "CLOSED", "isDraft": true });
+        assert_eq!(
+            extract_pr_state(&closed_draft).unwrap(),
+            (ForgePrState::Closed, None)
+        );
+
+        let merge_sha = "dddddddddddddddddddddddddddddddddddddddd";
+        let merged_draft = json!({
+            "state": "MERGED",
+            "isDraft": true,
+            "mergeCommit": { "oid": merge_sha }
+        });
+        assert_eq!(
+            extract_pr_state(&merged_draft).unwrap(),
+            (ForgePrState::Merged, Some(merge_sha.into()))
+        );
+    }
+
+    #[test]
+    fn duplicate_comment_node_ids_increment_from_base() {
+        let payload = serde_json::to_vec(&json!({
+            "number": 9,
+            "url": "https://github.com/acme/widget/pull/9",
+            "state": "OPEN",
+            "baseRefName": "main",
+            "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "headRefName": "feat/dup",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "comments": [
+                { "id": "IC_dup", "author": { "login": "alice" }, "body": "first" },
+                { "id": "IC_dup", "author": { "login": "alice" }, "body": "second" },
+                { "id": "IC_dup", "author": { "login": "alice" }, "body": "third" }
+            ]
+        }))
+        .unwrap();
+        let built = build_observation(
+            &payload,
+            "dup.json",
+            None,
+            None,
+            None,
+            InputFormat::Auto,
+            &IngestOverrides::default(),
+            &[],
+        )
+        .unwrap();
+        let comment_ids: Vec<&str> = built
+            .document
+            .items
+            .iter()
+            .filter(|i| i.kind == "comment")
+            .map(|i| i.node_id.as_str())
+            .collect();
+        assert_eq!(comment_ids, vec!["IC_dup", "IC_dup-2", "IC_dup-3"]);
     }
 }

@@ -75,16 +75,228 @@ pub(super) struct PendingBinding {
     pub binding_event_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackIndexStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Clone, Debug)]
+struct OdbSnapshot {
+    loose: BTreeSet<String>,
+    packs: BTreeMap<PathBuf, PackIndexStamp>,
+}
+
 #[derive(Default)]
 pub(super) struct Observation {
     refs: Option<BTreeMap<String, String>>,
-    objects: Option<BTreeMap<String, String>>,
+    odb: Option<OdbSnapshot>,
     worktrees: Option<BTreeMap<PathBuf, Option<String>>>,
     pub events: Option<BTreeSet<String>>,
     intent: Option<RewriteIntent>,
     owner: Option<Option<OwnerRecord>>,
     allocation: Option<Allocation>,
     pub errors: Vec<String>,
+}
+
+fn objects_directory(cwd: &Path) -> Result<PathBuf> {
+    match std::env::var_os("GIT_OBJECT_DIRECTORY").filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            Ok(if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            })
+        }
+        None => Ok(gitio::common_dir(cwd)?.join("objects")),
+    }
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn observe_odb(cwd: &Path) -> Result<OdbSnapshot> {
+    use std::os::unix::fs::MetadataExt;
+    let objects_dir = objects_directory(cwd)?;
+    let entries = std::fs::read_dir(&objects_dir)
+        .with_context(|| format!("cannot read object directory {}", objects_dir.display()))?;
+    let mut loose = BTreeSet::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(prefix) = file_name.to_str() else {
+            continue;
+        };
+        if prefix.len() != 2 || !is_lower_hex(prefix) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let fanout = std::fs::read_dir(entry.path()).with_context(|| {
+            format!(
+                "cannot read loose object directory {}",
+                entry.path().display()
+            )
+        })?;
+        for obj in fanout {
+            let obj = obj?;
+            let name = obj.file_name();
+            let Some(rest) = name.to_str() else {
+                continue;
+            };
+            if matches!(rest.len(), 38 | 62) && is_lower_hex(rest) {
+                loose.insert(format!("{prefix}{rest}"));
+            }
+        }
+    }
+    let mut packs = BTreeMap::new();
+    let pack_dir = objects_dir.join("pack");
+    match std::fs::read_dir(&pack_dir) {
+        Ok(pack_entries) => {
+            for entry in pack_entries {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "idx") {
+                    continue;
+                }
+                let meta = entry.metadata()?;
+                packs.insert(
+                    path,
+                    PackIndexStamp {
+                        len: meta.len(),
+                        modified: meta.modified().ok(),
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    },
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot read pack directory {}", pack_dir.display()))
+        }
+    }
+    Ok(OdbSnapshot { loose, packs })
+}
+
+fn parse_pack_index_v2(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.len() < 1032 || &bytes[0..4] != b"\xfftOc" {
+        return None;
+    }
+    if u32::from_be_bytes(bytes[4..8].try_into().ok()?) != 2 {
+        return None;
+    }
+    let mut prev = 0u32;
+    for slot in 0..256 {
+        let start = 8 + slot * 4;
+        let current = u32::from_be_bytes(bytes[start..start + 4].try_into().ok()?);
+        if current < prev {
+            return None;
+        }
+        prev = current;
+    }
+    let count = usize::try_from(prev).ok()?;
+    if count == 0 {
+        return (bytes.len() == 1032 + 40 || bytes.len() == 1032 + 64).then(Vec::new);
+    }
+    for hash_len in [20usize, 32usize] {
+        let Some(names_end) = count
+            .checked_mul(hash_len)
+            .and_then(|n| 1032usize.checked_add(n))
+        else {
+            continue;
+        };
+        let Some(crc_end) = count.checked_mul(4).and_then(|n| names_end.checked_add(n)) else {
+            continue;
+        };
+        let Some(offsets_end) = count.checked_mul(4).and_then(|n| crc_end.checked_add(n)) else {
+            continue;
+        };
+        if offsets_end > bytes.len() {
+            continue;
+        }
+        let large_offsets = bytes[crc_end..offsets_end]
+            .chunks_exact(4)
+            .filter(|chunk| chunk[0] & 0x80 != 0)
+            .count();
+        let Some(expected_len) = large_offsets
+            .checked_mul(8)
+            .and_then(|n| offsets_end.checked_add(n))
+            .and_then(|n| n.checked_add(hash_len * 2))
+        else {
+            continue;
+        };
+        if bytes.len() != expected_len {
+            continue;
+        }
+        let mut oids = Vec::with_capacity(count);
+        for chunk in bytes[1032..names_end].chunks_exact(hash_len) {
+            oids.push(hex::encode(chunk));
+        }
+        return Some(oids);
+    }
+    None
+}
+
+fn read_pack_index_oids(cwd: &Path, path: &Path) -> Result<Vec<String>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("cannot read pack index {}", path.display()))?;
+    if let Some(oids) = parse_pack_index_v2(&bytes) {
+        return Ok(oids);
+    }
+    let stdout = gitio::git_piped(cwd, &["show-index"], &bytes)
+        .with_context(|| format!("cannot inspect pack index {}", path.display()))?;
+    let stdout = String::from_utf8_lossy(&stdout);
+    stdout
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .map(str::to_string)
+                .context("malformed git show-index output")
+        })
+        .collect()
+}
+
+fn diff_odb(cwd: &Path, before: &OdbSnapshot, after: &OdbSnapshot) -> Result<Vec<ObjectEffect>> {
+    let mut new_oids: BTreeSet<String> = after.loose.difference(&before.loose).cloned().collect();
+    let changed_packs: Vec<&PathBuf> = after
+        .packs
+        .iter()
+        .filter(|(path, stamp)| before.packs.get(*path) != Some(*stamp))
+        .map(|(path, _)| path)
+        .collect();
+    if !changed_packs.is_empty() {
+        let mut prior_pack_oids = BTreeSet::new();
+        for (path, stamp) in &before.packs {
+            if after.packs.get(path) == Some(stamp) {
+                prior_pack_oids.extend(read_pack_index_oids(cwd, path)?);
+            }
+        }
+        for path in changed_packs {
+            for oid in read_pack_index_oids(cwd, path)? {
+                if !before.loose.contains(&oid) && !prior_pack_oids.contains(&oid) {
+                    new_oids.insert(oid);
+                }
+            }
+        }
+    }
+    if new_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    gitio::close_object_readers();
+    let mut effects = Vec::with_capacity(new_oids.len());
+    for oid in new_oids {
+        if let Some(kind) = gitio::object_type(cwd, &oid)? {
+            effects.push(ObjectEffect { oid, kind });
+        }
+    }
+    Ok(effects)
 }
 
 fn observe<T>(
@@ -116,24 +328,8 @@ pub(super) fn observation(ctx: &Ctx, change: Option<&str>, checkout: Option<&Pat
             })
             .collect()
     });
-    observed.objects = observe(&mut observed.errors, "Git objects", || {
-        let output = gitio::git(
-            &ctx.cwd,
-            &[
-                "cat-file",
-                "--batch-all-objects",
-                "--batch-check=%(objectname) %(objecttype)",
-            ],
-        )?;
-        output
-            .lines()
-            .map(|line| {
-                let (oid, kind) = line
-                    .split_once(' ')
-                    .context("malformed object observation")?;
-                Ok((oid.to_string(), kind.to_string()))
-            })
-            .collect()
+    observed.odb = observe(&mut observed.errors, "Git objects", || {
+        observe_odb(&ctx.cwd)
     });
     observed.worktrees = observe(&mut observed.errors, "Git checkouts", || {
         Ok(gitio::worktree_inventory(&ctx.cwd)?
@@ -227,12 +423,11 @@ pub(super) fn effects(
             }
         }
     }
-    if let (Some(before), Some(after)) = (&before.objects, &after.objects) {
-        for (oid, kind) in after.iter().filter(|(oid, _)| !before.contains_key(*oid)) {
-            effects.objects.push(ObjectEffect {
-                oid: oid.clone(),
-                kind: kind.clone(),
-            });
+    if let (Some(before), Some(after_odb)) = (&before.odb, &after.odb) {
+        if let Some(objects) = observe(&mut after.errors, "Git objects", || {
+            diff_odb(&ctx.cwd, before, after_odb)
+        }) {
+            effects.objects = objects;
         }
     }
     if let (Some(before), Some(after)) = (&before.worktrees, &after.worktrees) {
@@ -323,4 +518,83 @@ pub(super) fn effects(
     }
     effects.observation_errors = after.errors;
     (effects, event_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo(root: &Path) {
+        std::fs::create_dir_all(root).unwrap();
+        gitio::git(root, &["init", "-b", "master"]).unwrap();
+        gitio::git(root, &["config", "user.name", "Alice"]).unwrap();
+        gitio::git(root, &["config", "user.email", "alice@arc-fixture.dev"]).unwrap();
+        gitio::git(root, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        gitio::git(root, &["add", "seed.txt"]).unwrap();
+        gitio::git(root, &["commit", "-m", "seed"]).unwrap();
+    }
+
+    #[test]
+    fn odb_snapshot_detects_new_loose_objects_and_ignores_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init_repo(&root);
+
+        let before = observe_odb(&root).unwrap();
+        let noop = observe_odb(&root).unwrap();
+        assert!(diff_odb(&root, &before, &noop).unwrap().is_empty());
+
+        let blob_path = dir.path().join("extra.txt");
+        std::fs::write(&blob_path, "extra payload\n").unwrap();
+        let blob_oid =
+            gitio::git(&root, &["hash-object", "-w", blob_path.to_str().unwrap()]).unwrap();
+        let after = observe_odb(&root).unwrap();
+        let added = diff_odb(&root, &before, &after).unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].oid, blob_oid);
+        assert_eq!(added[0].kind, "blob");
+    }
+
+    #[test]
+    fn odb_snapshot_detects_new_packfile_objects_and_ignores_repacked_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init_repo(&root);
+
+        // Repacking existing loose objects creates a packfile with no new OIDs.
+        let before_repack = observe_odb(&root).unwrap();
+        gitio::git(&root, &["repack", "-ad"]).unwrap();
+        let after_repack = observe_odb(&root).unwrap();
+        assert!(!after_repack.packs.is_empty());
+        assert!(
+            diff_odb(&root, &before_repack, &after_repack)
+                .unwrap()
+                .is_empty(),
+            "repacking existing loose objects must not report new objects"
+        );
+
+        // Adding a new commit and packing it into an additional packfile reports
+        // only the newly added objects (excluding the unchanged earlier pack).
+        let before_new = after_repack;
+        std::fs::write(root.join("new.txt"), "packed new content\n").unwrap();
+        gitio::git(&root, &["add", "new.txt"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "new packed commit"]).unwrap();
+        let new_commit = gitio::head(&root).unwrap();
+        gitio::git(&root, &["repack", "-d"]).unwrap();
+        let after_new = observe_odb(&root).unwrap();
+        let added = diff_odb(&root, &before_new, &after_new).unwrap();
+        assert!(
+            added
+                .iter()
+                .any(|obj| obj.oid == new_commit && obj.kind == "commit"),
+            "new packed commit {new_commit} missing from diff"
+        );
+        // Existing objects from the first pack must not appear.
+        let seed_commit = gitio::git(&root, &["rev-parse", "HEAD~1"]).unwrap();
+        assert!(
+            !added.iter().any(|obj| obj.oid == seed_commit),
+            "pre-existing packed commit {seed_commit} must not be reported"
+        );
+    }
 }
