@@ -160,6 +160,54 @@ fn fork_adopts_a_hand_made_fork_worktree() {
     assert!(again.contains("already journaled"), "{again}");
 }
 
+/// A change on a branch a retired fork once held is still answered in full
+/// when the event log cannot be read: the report names the log, and the
+/// unproven retirement keeps the branch refused.
+#[test]
+fn check_reports_an_unreadable_log_on_a_branch_a_retired_fork_held() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    git(&repo.root, &["branch", "operator/reused"]);
+    stdout(repo.arc(&repo.root).args([
+        "fork",
+        "adopt",
+        "reused",
+        "--branch",
+        "operator/reused",
+        "--intent",
+        "a trial",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["fork", "retire", "reused", "done"]),
+    );
+    git(&repo.root, &["switch", "-q", "operator/reused"]);
+    let change = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "reused-branch",
+        "--no-worktree",
+        "--adopt",
+        "operator/reused",
+    ])));
+    let journal = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let events = journal.join("events.jsonl");
+    fs::set_permissions(&events, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&events).is_err() {
+        let out = repo
+            .arc(&repo.root)
+            .args(["check", &change, "--json"])
+            .output()
+            .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|error| panic!("{error}: {out:?}"));
+        assert_eq!(report["ready"], false, "{report}");
+        assert!(report["proof_check_error"].is_string(), "{report}");
+        let status = json_stdout(repo.arc(&repo.root).args(["status", &change]));
+        assert_ne!(status["next_action"], "promote_fork:reused", "{status}");
+    }
+    fs::set_permissions(&events, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 /// A fork of a fork is refused: the base must be an integrated branch, or
 /// the fork chain stops being a chain of records.
 #[test]

@@ -2642,6 +2642,26 @@ fn catchup_thread_matches_declared_recorded_and_inferred_single_query_with_deleg
         "{text}"
     );
 
+    // A change opened under the link and written to under it again is
+    // printed once.
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "opencode")
+            .env("ARC_SESSION", "sess-recorded-only")
+            .env("ARC_SESSION_LINK", &link)
+            .args(["rounds", "comment", &id_a, "--body", "seen again"]),
+    );
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["catchup", "--thread", &shorthand]),
+    );
+    assert_eq!(text.matches(&id_a).count(), 1, "{text}");
+    assert!(
+        text.contains("  1 change(s) listed above also recorded this thread"),
+        "{text}"
+    );
+
     // A row both recorded under the link and matched by a projected session
     // is printed once, and the other match is counted. JSON keeps both.
     let twice = stdout(
@@ -2709,6 +2729,21 @@ fn catchup_names_uncommitted_work_in_an_open_change_worktree() {
     let usage = &json["worktrees"]["changes"][0];
     assert_eq!(usage["dirty_files"], 1, "{json}");
     assert_eq!(usage["untracked_files"], 1, "{json}");
+
+    // A directory Git cannot open may hold work, so the row says so.
+    use std::os::unix::fs::PermissionsExt;
+    let private = worktree.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("work.txt"), "work\n").unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&private).is_ok();
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        !text.contains("uncommitted work unread"),
+        readable,
+        "{text}"
+    );
 }
 
 #[test]

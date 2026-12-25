@@ -49,6 +49,21 @@ pub fn fork_slug_for_branch(cwd: &Path, branch: &str) -> Result<Option<String>> 
     identity::marker_slug_for_branch(cwd, branch)
 }
 
+/// The fork a readiness report names for a branch. An event log that cannot
+/// be read cannot show that a marked fork was retired, so the marker still
+/// counts here; the report names the unreadable log beside it.
+pub(crate) fn fork_slug_for_report(cwd: &Path, branch: &str) -> Result<Option<String>> {
+    fork_slug_for_branch(cwd, branch).or_else(|error| {
+        let unread = crate::journal::resolve_dir(cwd)
+            .and_then(|dir| crate::journal::read_events(&dir))
+            .is_err();
+        match (unread, identity::marked_slug(cwd, branch)?) {
+            (true, Some(slug)) => Ok(Some(slug)),
+            _ => Err(error),
+        }
+    })
+}
+
 fn fork_branch(slug: &str) -> String {
     format!("{FORK_BRANCH_PREFIX}{slug}")
 }

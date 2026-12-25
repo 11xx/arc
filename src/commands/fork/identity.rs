@@ -201,6 +201,21 @@ pub(super) fn by_current_path(cwd: &Path) -> Result<Option<ForkIdentity>> {
     }))
 }
 
+fn markers_for_branch(dir: &Path, branch: &str) -> Vec<ForkMarker> {
+    fork_markers(dir)
+        .into_iter()
+        .filter(|marker| marker_branch(marker).as_deref() == Some(branch))
+        .collect()
+}
+
+/// The slug of the newest marker that records a branch, retired or not.
+pub(super) fn marked_slug(cwd: &Path, branch: &str) -> Result<Option<String>> {
+    let dir = crate::journal::resolve_dir(cwd)?;
+    Ok(markers_for_branch(&dir, branch)
+        .first()
+        .map(|marker| marker.slug().to_string()))
+}
+
 /// The slug of the marker that records a branch, read from the journal
 /// alone. The refusal asks whether a branch is recorded as a fork, and that
 /// answer lives in the marker: no Git inventory is needed, so a report for a
@@ -208,10 +223,7 @@ pub(super) fn by_current_path(cwd: &Path) -> Result<Option<ForkIdentity>> {
 /// Newest marker first, so the most recent claim about a branch answers.
 pub(super) fn marker_slug_for_branch(cwd: &Path, branch: &str) -> Result<Option<String>> {
     let dir = crate::journal::resolve_dir(cwd)?;
-    let markers: Vec<_> = fork_markers(&dir)
-        .into_iter()
-        .filter(|marker| marker_branch(marker).as_deref() == Some(branch))
-        .collect();
+    let markers = markers_for_branch(&dir, branch);
     // An unmarked branch is no fork whatever the event log says, so a log
     // that cannot be read is left to the checks that depend on it.
     if markers.is_empty() {

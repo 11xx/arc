@@ -1840,6 +1840,21 @@ impl StagedRecord {
         crate::feed::ledger_written(&self.path);
         synced.map_err(|error| publication_failure(true, error))
     }
+
+    /// Put the record in place of whatever is at its path.
+    pub(crate) fn replace(self) -> Result<()> {
+        crate::store::forget_shared_reads(Some(&self.path));
+        if let Ok(present) = fs::metadata(&self.path) {
+            fs::set_permissions(&self.temporary, present.permissions())?;
+        }
+        fs::rename(&self.temporary, &self.path)
+            .with_context(|| format!("cannot replace {}", self.path.display()))?;
+        let dir = self
+            .path
+            .parent()
+            .context("replica event path has no parent")?;
+        Ok(File::open(dir)?.sync_all()?)
+    }
 }
 
 impl Drop for StagedRecord {

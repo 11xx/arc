@@ -4861,89 +4861,81 @@ impl Store {
             message: format!("batch directory preparation failed: {error:#}"),
         })?;
         let path = dir.join(format!("{}.json", ids::new_identifier()));
-        // The format rises before the batch appears, so no older binary reads a
-        // batch it cannot interpret. Writing the batch out first keeps a
-        // refused publication from raising it.
+        // Written out first, so running out of room for the batch is found
+        // before the format rises.
         let staged = crate::replica::StagedRecord::write(&path, &serde_json::to_vec_pretty(batch)?)
             .context("import admission publication failed; nothing was published")?;
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_concurrent_semantics)
-        {
-            self.stamp_format_locked(11)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_work_semantics)
-        {
-            self.stamp_format_locked(12)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_suspension_semantics)
-        {
-            self.stamp_format_locked(13)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_review_round_semantics)
-        {
-            self.stamp_format_locked(14)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_cross_repo_lands_with_semantics)
-        {
-            self.stamp_format_locked(15)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_final_round_max_lines_semantics)
-        {
-            self.stamp_format_locked(16)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_budget_mode_semantics)
-        {
-            self.stamp_format_locked(17)?;
-        }
-        if adopt_budgets
-            || batch
-                .events
-                .iter()
-                .chain(&batch.repository_events)
-                .any(has_budget_semantics)
-        {
-            self.stamp_format_locked(9)?;
-        }
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_base_pass_semantics)
-        {
-            self.stamp_format_locked(10)?;
-        }
-        self.stamp_format_locked(7)?;
-        staged.publish().context(
-            "import admission publication failed; inspect the published batch before retrying",
-        )?;
-        Ok(())
+        type Needs = fn(&serde_json::Value) -> bool;
+        let semantics: [(u32, Needs); 9] = [
+            (9, has_budget_semantics),
+            (10, has_base_pass_semantics),
+            (11, has_concurrent_semantics),
+            (12, has_work_semantics),
+            (13, has_suspension_semantics),
+            (14, has_review_round_semantics),
+            (15, has_cross_repo_lands_with_semantics),
+            (16, has_final_round_max_lines_semantics),
+            (17, has_budget_mode_semantics),
+        ];
+        let format = semantics
+            .into_iter()
+            .filter(|(_, needs)| {
+                batch
+                    .events
+                    .iter()
+                    .chain(&batch.repository_events)
+                    .any(needs)
+            })
+            .map(|(introduced_in, _)| introduced_in)
+            .chain([7])
+            .chain(adopt_budgets.then_some(9))
+            .max()
+            .unwrap_or(7);
+        self.publish_at_format_locked(format, || staged.publish())
+            .context(
+                "import admission publication failed; inspect the published batch before retrying",
+            )
+    }
+
+    /// Raise the store format to `introduced_in`, then run `publish`. The
+    /// format rises first so that no older binary reads a record it cannot
+    /// interpret, and returns to what it was when `publish` reports that it
+    /// published nothing. A process killed between the two leaves the higher
+    /// format with no record that needs it, which only keeps older binaries
+    /// out; publishing again completes it.
+    fn publish_at_format_locked(
+        &self,
+        introduced_in: u32,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let config = self.root.join("config.json");
+        // Held on disk from here, so putting it back needs no room.
+        let earlier = match fs::read(&config) {
+            Ok(bytes)
+                if serde_json::from_slice::<StoreConfig>(&bytes)
+                    .is_ok_and(|config| config.schema_version < introduced_in) =>
+            {
+                Some(crate::replica::StagedRecord::write(&config, &bytes)?)
+            }
+            _ => None,
+        };
+        let raised = self.stamp_format_locked(introduced_in);
+        let stamped = raised.is_ok();
+        raised.and_then(|()| publish()).map_err(|error| {
+            let published = stamped
+                && error
+                    .downcast_ref::<crate::model::OperationFailure>()
+                    .is_none_or(|failure| failure.published);
+            match earlier
+                .filter(|_| !published)
+                .map(|earlier| earlier.replace())
+            {
+                Some(Err(restore)) => {
+                    error.context(format!("the store format stays raised: {restore:#}"))
+                }
+                _ => error,
+            }
+        })
     }
 
     /// Write a repository-scoped event verbatim, as import does for a change.
@@ -8039,6 +8031,60 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(stored.schema_version, 3);
     }
+
+    /// Claim: a publication that reports it published nothing leaves the
+    /// store format as it was, and one that published, or cannot say, keeps
+    /// the raised format. Rejects an import refused at its last step that
+    /// locks older binaries out of a store it did not change, and a rollback
+    /// beneath a published record.
+    #[test]
+    fn an_unpublished_record_returns_the_format_it_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = StoreConfig {
+            schema_version: 1,
+            repository_id: "repo".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let before = serde_json::to_vec_pretty(&config).unwrap();
+        fs::write(&path, &before).unwrap();
+        let store = test_store(dir.path());
+        let format = || {
+            serde_json::from_slice::<StoreConfig>(&fs::read(&path).unwrap())
+                .unwrap()
+                .schema_version
+        };
+        let failure = |published| {
+            anyhow::Error::from(crate::model::OperationFailure {
+                published,
+                message: "no space left on device".into(),
+            })
+        };
+        let refused = store.publish_at_format_locked(7, || {
+            assert_eq!(format(), 7, "the format rises before the record appears");
+            Err(failure(false))
+        });
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        assert!(store
+            .publish_at_format_locked(7, || Err(failure(true)))
+            .is_err());
+        assert_eq!(format(), 7);
+        assert!(store
+            .publish_at_format_locked(9, || Err(anyhow::anyhow!("unclear")))
+            .is_err());
+        assert_eq!(format(), 9);
+        store.publish_at_format_locked(11, || Ok(())).unwrap();
+        assert_eq!(format(), 11);
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
     fn open_change(store: &Store, change: &str) {
         let opening: Event = serde_json::from_value(serde_json::json!({
             "schema_version": crate::model::SCHEMA_VERSION, "event_id": ids::new_event_id().unwrap(), "repository_id":"repo", "change_id": change, "actor":"writer", "created_at":"2026-10-04T00:00:00Z",

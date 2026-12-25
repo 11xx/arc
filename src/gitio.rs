@@ -3478,6 +3478,21 @@ fn glob_capture<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
     }
 }
 
+/// What a `status` command prints, refused when Git skipped a directory it
+/// could not open. Git warns about one and exits 0, so its listing alone
+/// would call a worktree clean with work inside that directory.
+fn status_text(cwd: &Path, args: &[&str]) -> Result<String> {
+    let mut command = git_command_for(cwd);
+    command.args(args).env("LC_ALL", "C").current_dir(cwd);
+    let out = command_output(&mut command)
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() || stderr.contains("could not open directory") {
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Modified tracked files and untracked files in a worktree, by count.
 /// Uses a single `git status --porcelain=v1` invocation (`-uall`, or
 /// `--untracked-files=no` for tracked-only worktrees) to count tracked changes
@@ -3488,18 +3503,7 @@ pub fn worktree_dirt(cwd: &Path) -> Result<(usize, usize)> {
     } else {
         &["status", "--porcelain=v1", "-uall"]
     };
-    let mut command = git_command_for(cwd);
-    command.args(args).current_dir(cwd);
-    let out = command_output(&mut command)
-        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
-    if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = status_text(cwd, args)?;
     let mut dirty = 0usize;
     let mut untracked = 0usize;
     for line in text.lines() {

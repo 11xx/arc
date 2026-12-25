@@ -3229,7 +3229,18 @@ fn format_catchup_thread(output: &ThreadCatchupOutput) -> String {
     if recorded_total == 0 {
         let _ = writeln!(out, "  (none)");
     } else {
-        for ch in &output.recorded.changes {
+        let (repeated, own): (Vec<_>, Vec<_>) = output.recorded.changes.iter().partition(|ch| {
+            let declared = &output.declared.changes;
+            declared.iter().any(|other| other.change_id == ch.change_id)
+        });
+        if !repeated.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {} change(s) listed above also recorded this thread",
+                repeated.len()
+            );
+        }
+        for ch in own {
             let _ = writeln!(
                 out,
                 "  change {} [{}] {} ({})",

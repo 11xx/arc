@@ -580,8 +580,10 @@ impl Walk {
 /// `for-each-repo` that runs `status --porcelain=v2 --branch` in each in
 /// turn. Every run begins with its `# branch.oid` header, which no entry line
 /// can, so the output splits into one answer per worktree in the order they
-/// were named. A worktree whose path cannot be one configuration value, or a
-/// run that fails or answers a different number of worktrees, answers none.
+/// were named. A path that cannot be one configuration value, or a different
+/// number of answers than worktrees, answers none. A run that fails, or that
+/// reports a directory Git could not open, does not say for which worktree,
+/// so then each is asked alone and the ones that cannot be read are left out.
 fn worktree_dirt(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, Dirt> {
     const KEY: &str = "arc.listing-worktree";
     let worktrees: Vec<&PathBuf> = worktrees
@@ -607,25 +609,152 @@ fn worktree_dirt(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, Dirt> {
     args.push(format!("--config={KEY}"));
     args.extend(["--", "status", "--porcelain=v2", "--branch"].map(str::to_string));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Ok(output) = git(cwd, &args) else {
-        return HashMap::new();
+    let answers = match super::status_text(cwd, &args) {
+        Ok(output) => status_counts(&output),
+        Err(_) => {
+            return worktrees
+                .into_iter()
+                .filter_map(|worktree| {
+                    let args = ["status", "--porcelain=v2", "--branch"];
+                    let output = super::status_text(worktree, &args).ok()?;
+                    Some((worktree.clone(), *status_counts(&output)?.first()?))
+                })
+                .collect();
+        }
     };
+    match answers {
+        Some(answers) if answers.len() == worktrees.len() => {
+            worktrees.into_iter().cloned().zip(answers).collect()
+        }
+        _ => HashMap::new(),
+    }
+}
+
+/// The entries each `status --porcelain=v2 --branch` run in `output` lists.
+fn status_counts(output: &str) -> Option<Vec<Dirt>> {
     let mut answers: Vec<Dirt> = Vec::new();
     for line in output.lines() {
         if line.starts_with("# branch.oid ") {
             answers.push((0, 0));
         } else if !line.starts_with("# ") && !line.is_empty() {
-            match answers.last_mut() {
-                Some((_, untracked)) if line.starts_with("? ") => *untracked += 1,
-                Some((changed, _)) => *changed += 1,
-                None => return HashMap::new(),
+            let (changed, untracked) = answers.last_mut()?;
+            if line.starts_with("? ") {
+                *untracked += 1;
+            } else {
+                *changed += 1;
             }
         }
     }
-    if answers.len() != worktrees.len() {
-        return HashMap::new();
+    Some(answers)
+}
+
+/// How far a target moved past a head's base, and whether the two sides can
+/// hold the same commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Drift {
+    /// `rev-list --count <base>..<target>`.
+    pub ahead: usize,
+    /// Whether some commit only the head reaches and some commit only the
+    /// target reaches touch one path in common. An absorbed commit touches
+    /// the same paths on both sides, whatever later commits did to them, so
+    /// `git cherry` finds none where this is false.
+    pub shares_a_path: bool,
+}
+
+/// The drift of each `(base, head)` against `target`, from a fixed number of
+/// Git commands however many bases and heads there are. A pair naming a
+/// commit that cannot be read is left out.
+pub(crate) fn drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> HashMap<Pair, Drift> {
+    read_drifts(cwd, target, pairs).unwrap_or_default()
+}
+
+fn read_drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> Option<HashMap<Pair, Drift>> {
+    let names = pairs
+        .iter()
+        .flat_map(|(base, head)| [base.as_str(), head.as_str()])
+        .chain([target]);
+    let ids = resolve_commits(cwd, names);
+    let target = ids.get(target)?;
+    let known: Vec<(&Pair, &String, &String)> = pairs
+        .iter()
+        .filter_map(|asked| Some((asked, ids.get(&asked.0)?, ids.get(&asked.1)?)))
+        .collect();
+    let bases: BTreeSet<&str> = known.iter().map(|(_, base, _)| base.as_str()).collect();
+    // Every base reaches the floor, so what the floor reaches is on neither
+    // side of any pair.
+    let floor = match bases.len() {
+        0 => return None,
+        1 => bases.first()?.to_string(),
+        _ => {
+            let mut args = vec!["merge-base", "--octopus"];
+            args.extend(&bases);
+            git(cwd, &args).ok()?.lines().next()?.to_string()
+        }
+    };
+    let tips: BTreeSet<&str> = known
+        .iter()
+        .flat_map(|(_, base, head)| [base.as_str(), head.as_str()])
+        .chain([target.as_str()])
+        .collect();
+    let walk = Walk::from(cwd, &floor, &tips)?;
+    let single: String = walk
+        .parents
+        .iter()
+        .filter(|(_, parents)| parents.len() < 2)
+        .map(|(commit, _)| format!("{commit}\n"))
+        .collect();
+    // A control character in a path is printed quoted, so only a header can
+    // begin with one.
+    let args = [
+        "diff-tree",
+        "--stdin",
+        "-r",
+        "--root",
+        "--no-renames",
+        "--name-only",
+        "--format=%x01%H",
+    ];
+    let listed = git_piped(cwd, &args, single.as_bytes()).ok()?;
+    let listed = String::from_utf8_lossy(&listed);
+    // A commit that changes nothing is not listed, and matches another such.
+    let mut paths: HashMap<&str, Vec<&str>> =
+        single.lines().map(|commit| (commit, vec![""])).collect();
+    let mut commit = None;
+    for line in listed.lines().filter(|line| !line.is_empty()) {
+        if let Some(id) = line.strip_prefix('\u{1}') {
+            paths.insert(id, Vec::new());
+            commit = Some(id);
+        } else {
+            paths.get_mut(commit?)?.push(line);
+        }
     }
-    worktrees.into_iter().cloned().zip(answers).collect()
+    let reached = |tip: &str| -> HashSet<&str> {
+        let tip = walk.parents.get_key_value(tip).map(|(tip, _)| tip.as_str());
+        tip.map(|tip| walk.reached(tip).into_iter().collect())
+            .unwrap_or_default()
+    };
+    let touched = |only: &HashSet<&str>, other: &HashSet<&str>| -> HashSet<&str> {
+        only.difference(other)
+            .filter_map(|commit| paths.get(commit))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    let on_target = reached(target);
+    Some(
+        known
+            .into_iter()
+            .map(|(asked, base, head)| {
+                let on_head = reached(head);
+                let drift = Drift {
+                    ahead: on_target.difference(&reached(base)).count(),
+                    shares_a_path: !touched(&on_head, &on_target)
+                        .is_disjoint(&touched(&on_target, &on_head)),
+                };
+                (asked.clone(), drift)
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

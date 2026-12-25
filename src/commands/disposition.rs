@@ -99,6 +99,8 @@ struct GitCache<'a> {
     integrated_paths: HashMap<String, Option<Vec<String>>>,
     integrated_diff_scans: usize,
     cherry_scans: usize,
+    /// Whether a target and a head can hold the same commit, by that pair.
+    comparable: HashMap<(String, String), bool>,
 }
 
 impl<'a> GitCache<'a> {
@@ -114,7 +116,53 @@ impl<'a> GitCache<'a> {
             integrated_paths: HashMap::new(),
             integrated_diff_scans: 0,
             cherry_scans: 0,
+            comparable: HashMap::new(),
         }
+    }
+
+    /// The target tip, the open tip and the base their comparison starts at.
+    fn endpoints(&mut self, state: &ChangeState) -> (Option<String>, Option<String>, String) {
+        let target = self.branch_head(&state.target_branch);
+        let head = self.branch_head(&state.branch).or_else(|| {
+            state
+                .latest_patchset()
+                .map(|patchset| patchset.head.clone())
+        });
+        let base = match (target.as_deref(), head.as_deref()) {
+            (Some(target), Some(head)) => self.merge_base(target, head),
+            _ => None,
+        };
+        (target, head, base.unwrap_or_else(|| state.base.clone()))
+    }
+
+    /// Read how far each target moved past the open changes on it, in a
+    /// number of Git commands that does not grow with those changes.
+    fn prefetch_drift<'s>(&mut self, open: impl Iterator<Item = &'s ChangeState>) {
+        if !self.has_git {
+            return;
+        }
+        let mut by_target: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        for state in open {
+            if let (Some(target), Some(head), base) = self.endpoints(state) {
+                if !base.is_empty() && base != target {
+                    by_target.entry(target).or_default().insert((base, head));
+                }
+            }
+        }
+        let mut ranges = BTreeSet::new();
+        for (target, pairs) in by_target {
+            for ((base, head), drift) in gitio::listing::drifts(self.cwd, &target, &pairs) {
+                if drift.ahead > 0 && head != base {
+                    ranges.insert((base.clone(), target.clone()));
+                }
+                self.ahead_counts
+                    .insert((base, target.clone()), Some(drift.ahead));
+                self.comparable
+                    .insert((target.clone(), head), drift.shares_a_path);
+            }
+        }
+        let ranges: Vec<_> = ranges.into_iter().collect();
+        gitio::listing::prefetch_changed_paths(self.cwd, &ranges);
     }
 
     fn branch_head(&mut self, branch: &str) -> Option<String> {
@@ -182,6 +230,10 @@ impl<'a> GitCache<'a> {
             || target_head.is_empty()
             || active_head.is_empty()
             || target_head == active_head
+            || self
+                .comparable
+                .get(&(target_head.to_string(), active_head.to_string()))
+                == Some(&false)
             || self.cherry_scans >= MAX_CHERRY_SCANS
         {
             return None;
@@ -211,7 +263,9 @@ impl<'a> GitCache<'a> {
         if !path.is_dir() {
             return false;
         }
-        matches!(gitio::is_clean(path), Ok(false))
+        // A worktree that cannot be read may hold work.
+        let dirt = gitio::listing::dirt(path).map_or_else(|| gitio::worktree_dirt(path), Ok);
+        !matches!(dirt, Ok((0, 0)))
     }
 
     fn changed_paths(&mut self, base: &str, head: &str) -> Option<Vec<String>> {
@@ -360,6 +414,7 @@ pub(crate) fn collect_with_active_delegates(
         .collect();
     let artifact_citations = build_artifact_citations(&integrated);
     let mut cache = GitCache::new(cwd, has_git);
+    cache.prefetch_drift(states.values().filter(|state| state.closure.is_none()));
 
     let mut changes = Vec::new();
     for state in states.values().filter(|state| state.closure.is_none()) {
@@ -412,18 +467,7 @@ fn evaluate_change(
     let age_days = elapsed_days(last_activity, now);
     let liveness = claim_liveness(state, now);
 
-    let target_head = cache.branch_head(&state.target_branch);
-    let active_head = cache.branch_head(&state.branch).or_else(|| {
-        state
-            .latest_patchset()
-            .map(|patchset| patchset.head.clone())
-    });
-    let effective_base = match (target_head.as_deref(), active_head.as_deref()) {
-        (Some(target), Some(head)) => cache
-            .merge_base(target, head)
-            .unwrap_or_else(|| state.base.clone()),
-        _ => state.base.clone(),
-    };
+    let (target_head, active_head, effective_base) = cache.endpoints(state);
     let base_drift_commits = target_head
         .as_deref()
         .and_then(|target| cache.ahead_count(&effective_base, target));
@@ -438,9 +482,10 @@ fn evaluate_change(
     let (target_path_overlap, range_diff_hint, cherry_absorbed_commits, cherry_unique_commits) =
         match (drifted, target_head.as_deref(), active_head.as_deref()) {
             (true, Some(target), Some(head)) if head != effective_base => {
-                let read = cache.changed_paths(&effective_base, target);
-                let target_paths = read.as_deref().unwrap_or_default();
-                let overlap = intersect_paths(&change_paths, target_paths, MAX_OVERLAP_PATHS);
+                let target_paths = cache
+                    .changed_paths(&effective_base, target)
+                    .unwrap_or_default();
+                let overlap = intersect_paths(&change_paths, &target_paths, MAX_OVERLAP_PATHS);
                 let hint = format!(
                     "git range-diff {}..{} {}..{} (or arc rebase {})",
                     short_rev(&effective_base),
@@ -449,13 +494,7 @@ fn evaluate_change(
                     short_rev(target),
                     state.change_id
                 );
-                // A commit the target absorbed changed a path the target
-                // changed, so without one there is nothing to compare.
-                let comparable = !overlap.is_empty() || read.is_none();
-                let counts = comparable
-                    .then(|| cache.cherry_counts(target, head))
-                    .flatten();
-                let (absorbed, unique) = match counts {
+                let (absorbed, unique) = match cache.cherry_counts(target, head) {
                     Some((absorbed, unique)) if absorbed > 0 => (Some(absorbed), Some(unique)),
                     _ => (None, None),
                 };

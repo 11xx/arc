@@ -584,10 +584,12 @@ impl Ctx {
         use crate::coordinate::{actor_defect, is_placeholder, model_defect};
         if let Some(subject) = self.on_behalf_of.as_deref().and_then(ModelSubject::parse) {
             if let Some(model) = subject.model {
-                // A subject that names no session is judged against the
-                // caller's, whose id may stand where the model belongs.
-                let session = subject.session.or(self.session.as_deref());
-                if let Some(defect) = model_defect(model, session) {
+                // The caller's own session id can stand where the model
+                // belongs as well as the subject's.
+                let defect = [subject.session, self.session.as_deref()]
+                    .into_iter()
+                    .find_map(|session| model_defect(model, session));
+                if let Some(defect) = defect {
                     bail!(
                         "--on-behalf-of/ARC_ON_BEHALF_OF declares model {model:?}: {}",
                         defect.reason()
@@ -1250,7 +1252,7 @@ impl Ctx {
             dependency_status(state, &states),
             changes_blocked_by(&state.change_id, &states),
             chrono::Utc::now(),
-            fork::fork_slug_for_branch(&self.cwd, &state.branch)?,
+            fork::fork_slug_for_report(&self.cwd, &state.branch)?,
             shape,
             evaluate,
             status::DangerFloor {
@@ -1306,7 +1308,7 @@ impl Ctx {
         let declarations = crate::declarations::for_change(&self.cwd, state)?;
         let dep_status = dependency_status(state, states);
         let blocks = changes_blocked_by(&state.change_id, states);
-        let fork = fork::fork_slug_for_branch(&self.cwd, &state.branch)?;
+        let fork = fork::fork_slug_for_report(&self.cwd, &state.branch)?;
         let open_prereq_heads = status::open_prerequisite_heads(&self.cwd, state, states);
         let floor = status::DangerFloor {
             open_prerequisite_heads: &open_prereq_heads,
@@ -1388,7 +1390,7 @@ impl Ctx {
             changes_blocked_by(&state.change_id, &states),
             chrono::Utc::now(),
             Some(toplevel.as_path()),
-            fork::fork_slug_for_branch(&self.cwd, &state.branch)?,
+            fork::fork_slug_for_report(&self.cwd, &state.branch)?,
         )?;
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, &states,

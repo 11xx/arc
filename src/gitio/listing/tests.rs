@@ -213,7 +213,101 @@ fn batched_cleanliness_is_each_status_answer() {
 
     let mut unreadable = worktrees.clone();
     unreadable.insert(1, fixture._tmp.path().join("gone"));
-    assert!(worktree_dirt(root, &unreadable).is_empty());
+    assert_eq!(worktree_dirt(root, &unreadable), batched);
+}
+
+/// Claim: a worktree holding a directory Git cannot open has no answer, and
+/// the others keep theirs. Rejects reporting work inside that directory as a
+/// clean worktree, which Git's exit 0 invites.
+#[test]
+fn an_unreadable_directory_leaves_only_its_worktree_unanswered() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let worktrees: Vec<PathBuf> = ["closed", "open"]
+        .into_iter()
+        .map(|name| {
+            let path = fixture._tmp.path().join(name);
+            let at = path.to_str().unwrap();
+            git(root, &["worktree", "add", "-q", "-b", name, at]).unwrap();
+            path
+        })
+        .collect();
+    let private = worktrees[0].join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("work.txt"), "work\n").unwrap();
+    std::fs::write(worktrees[1].join("new.txt"), "new\n").unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let batched = worktree_dirt(root, &worktrees);
+    let alone = gitio::worktree_dirt(&worktrees[0]);
+    // A privileged reader opens it regardless.
+    let readable = std::fs::read_dir(&private).is_ok();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(batched[&worktrees[1]], (0, 1));
+    assert_eq!(batched.contains_key(&worktrees[0]), readable);
+    assert_eq!(alone.is_ok(), readable);
+}
+
+/// Claim: each drift answers what `rev-list --count` answers for its base,
+/// and `shares_a_path` is true wherever `git cherry` finds an absorbed
+/// commit, whatever either side did to the paths afterwards. Rejects judging
+/// absorption from the paths the two ends differ in, which a rename on the
+/// target or a revert on the head hides.
+#[test]
+fn drifts_count_like_git_and_never_hide_an_absorbed_commit() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let pick = |commit: &str| {
+        git(root, &["cherry-pick", "--allow-empty", commit]).unwrap();
+        gitio::head(root).unwrap()
+    };
+    let first = gitio::head(root).unwrap();
+    fixture.switch(&["-c", "renamed"]);
+    let renamed = fixture.commit("added.txt", "added\n");
+    fixture.switch(&["-c", "reverted", &first]);
+    let absorbed = fixture.commit("brief.txt", "brief\n");
+    git(root, &["revert", "--no-edit", &absorbed]).unwrap();
+    let reverted = fixture.commit("own.txt", "own\n");
+    fixture.switch(&["-c", "empty", &first]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "empty"]).unwrap();
+    let empty = gitio::head(root).unwrap();
+    fixture.switch(&["master"]);
+    let second = fixture.commit("master.txt", "one\n");
+    fixture.switch(&["-c", "apart", &second]);
+    let apart = fixture.commit("apart.txt", "apart\n");
+    fixture.switch(&["master"]);
+    pick(&renamed);
+    git(root, &["mv", "added.txt", "moved.txt"]).unwrap();
+    git(root, &["commit", "-q", "-m", "move"]).unwrap();
+    pick(&absorbed);
+    pick(&empty);
+    fixture.switch(&["-c", "side", &second]);
+    fixture.commit("side.txt", "side\n");
+    fixture.switch(&["master"]);
+    let target = fixture.merge("side");
+
+    let cases = [
+        (&first, &renamed, true),
+        (&first, &reverted, true),
+        (&first, &empty, true),
+        (&second, &apart, false),
+    ];
+    let pairs: BTreeSet<Pair> = cases
+        .iter()
+        .map(|(base, head, _)| pair(base, head))
+        .chain([pair("0123456789012345678901234567890123456789", &apart)])
+        .collect();
+    let answers = drifts(root, &target, &pairs);
+    assert_eq!(answers.len(), cases.len(), "{answers:?}");
+    for (base, head, shares) in cases {
+        let drift = answers[&pair(base, head)];
+        let ahead = gitio::ahead_count(root, base, &target).unwrap();
+        assert_eq!(drift.ahead, ahead, "{head}");
+        assert_eq!(drift.shares_a_path, shares, "{head}");
+        let cherry = git(root, &["cherry", &target, head]).unwrap();
+        let found = cherry.lines().any(|line| line.starts_with("- "));
+        assert!(drift.shares_a_path || !found, "{head}: {cherry}");
+    }
 }
 
 /// Claim: batched identity prefetch returns raw author and committer emails

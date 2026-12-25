@@ -5113,7 +5113,7 @@ fn build_report(
             "restore_branch".into()
         } else if target_unreadable {
             format!("restore_target:{}", state.target_branch)
-        } else if let Some(fork_slug) = &fork {
+        } else if let Some(fork_slug) = fork.as_ref().filter(|_| proof_check_error.is_none()) {
             format!("promote_fork:{fork_slug}")
         } else if dependency_status
             .blockers_ready
