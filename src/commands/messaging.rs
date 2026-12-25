@@ -1967,10 +1967,13 @@ fn is_substantive_session(row: &crate::session_store::RecentSession) -> bool {
 
 /// Select the sessions displayed in `arc catchup` text output.
 ///
-/// In default non-`--all` mode, hides the invoking session and reserves at
-/// least `limit.saturating_sub(1)` slots (when available) for substantive
-/// sessions so bursts of 0-item recording-only subagents cannot evict prior
-/// lead sessions.
+/// In default non-`--all` mode, hides the invoking session when any other
+/// session is available and reserves at least `limit.saturating_sub(1)` slots
+/// (when available) for substantive sessions so bursts of 0-item
+/// recording-only subagents cannot evict prior lead sessions. When no other
+/// session exists, falls back to keeping a substantive non-brand-new invoking
+/// session so single-session repos still show recorded handoffs and journal
+/// items.
 fn select_displayed_sessions(
     recent_sessions: &[crate::session_store::RecentSession],
     limit: usize,
@@ -1982,10 +1985,18 @@ fn select_displayed_sessions(
     if all {
         return recent_sessions.iter().take(limit).collect();
     }
-    let candidates: Vec<&crate::session_store::RecentSession> = recent_sessions
+    let mut candidates: Vec<&crate::session_store::RecentSession> = recent_sessions
         .iter()
         .filter(|row| !row.current && !row.is_brand_new_invoking())
         .collect();
+    if candidates.is_empty() {
+        candidates = recent_sessions
+            .iter()
+            .filter(|row| {
+                row.current && !row.is_brand_new_invoking() && is_substantive_session(row)
+            })
+            .collect();
+    }
     let substantive_count = candidates
         .iter()
         .filter(|row| is_substantive_session(row))
@@ -2513,7 +2524,9 @@ pub fn catchup(
         }
         println!("    session: {}", row.session);
         if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
-            rendered_t3_threads.insert(advisory.thread_id.as_str());
+            if advisory.scope != Some("session") {
+                rendered_t3_threads.insert(advisory.thread_id.as_str());
+            }
             println!("    {}", advisory.catchup_line());
             for line in advisory.catchup_active_lines() {
                 println!("      {line}");
@@ -3321,6 +3334,30 @@ mod tests {
 
         let expanded = select_displayed_sessions(&rows, 5, true);
         assert_eq!(expanded[0].session, "invoking-lead");
+    }
+
+    #[test]
+    fn select_displayed_sessions_single_session_fallback_vs_multi_session_hiding() {
+        let mut substantive_invoking = RecentSession::new("antigravity", "solo-lead");
+        substantive_invoking.current = true;
+        substantive_invoking.journal_items = 1;
+        substantive_invoking.handoffs = vec!["20261225T000000Z-resume-handoff.md".to_string()];
+
+        let solo = select_displayed_sessions(std::slice::from_ref(&substantive_invoking), 5, false);
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].session, "solo-lead");
+
+        let mut brand_new_invoking = RecentSession::new("antigravity", "fresh-lead");
+        brand_new_invoking.current = true;
+        let fresh_rows = [brand_new_invoking];
+        let fresh = select_displayed_sessions(&fresh_rows, 5, false);
+        assert!(fresh.is_empty());
+
+        let other = RecentSession::new("codex", "other-session");
+        let multi_rows = [substantive_invoking, other];
+        let multi = select_displayed_sessions(&multi_rows, 5, false);
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].session, "other-session");
     }
 
     #[test]

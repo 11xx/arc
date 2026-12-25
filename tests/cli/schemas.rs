@@ -2,7 +2,7 @@
 //! version bumped in code without the register being edited leaves it
 //! describing a format nothing writes.
 
-use super::common::{arc_binary, Repo};
+use super::common::Repo;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,7 +16,10 @@ const MINIMUM_SCHEMAS: usize = 10;
 #[test]
 fn every_schema_constant_is_registered_in_the_guide() {
     let repo = Repo::new();
-    let guide = crate::common::instruction_topics(&repo, &["schemas", "debt-obligations"]);
+    let guide = crate::common::instruction_topics(
+        &repo,
+        &["schemas", "schemas-internal", "debt-obligations"],
+    );
 
     let schemas = schema_constants();
     assert!(
@@ -90,11 +93,8 @@ fn collect_sources(at: &Path, sources: &mut Vec<PathBuf>) {
 
 #[test]
 fn model_provenance_versions_are_registered() {
-    let output = Command::new(arc_binary())
-        .args(["guide", "schemas"])
-        .output()
-        .unwrap();
-    let guide = String::from_utf8_lossy(&output.stdout);
+    let repo = Repo::new();
+    let guide = crate::common::instruction_topics(&repo, &["schemas", "schemas-internal"]);
     let schemas = schema_constants();
     for name in [
         "CHANGE_STATE_SCHEMA",

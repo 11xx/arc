@@ -560,34 +560,6 @@ fn find_supersession_candidates(
         if candidate.change_id == state.change_id {
             continue;
         }
-        // Exclude integrated changes already present in this change's ancestry
-        // (either before it opened or after a rebase), falling back to closure
-        // time when commit objects cannot be inspected.
-        let candidate_commit = candidate
-            .closure
-            .as_ref()
-            .and_then(|closure| closure.integrated_commit.as_deref());
-        let excluded_as_ancestor = match candidate_commit {
-            Some(commit) if cache.has_git => {
-                let anc_of_base = cache.is_ancestor(commit, effective_base);
-                let anc_of_head = active_head.and_then(|head| cache.is_ancestor(commit, head));
-                match (anc_of_base, anc_of_head) {
-                    (Some(true), _) | (_, Some(true)) => true,
-                    (Some(false), _) | (_, Some(false)) => false,
-                    (None, None) => candidate
-                        .closure
-                        .as_ref()
-                        .is_some_and(|closure| closure.created_at <= state.opened_at),
-                }
-            }
-            _ => candidate
-                .closure
-                .as_ref()
-                .is_some_and(|closure| closure.created_at <= state.opened_at),
-        };
-        if excluded_as_ancestor {
-            continue;
-        }
 
         let mut reasons = Vec::new();
         let mut ref_match = false;
@@ -629,18 +601,53 @@ fn find_supersession_candidates(
                 reasons.push(format!("overlapping paths ({overlap_count})"));
             }
         }
-        if !reasons.is_empty() {
-            let reason_count = reasons.len();
-            scored.push((
-                ref_match,
-                reason_count,
-                overlap_count,
-                SupersessionCandidate {
-                    change_id: candidate.change_id.clone(),
-                    reasons,
-                },
-            ));
+        if reasons.is_empty() {
+            continue;
         }
+
+        // Exclude integrated changes already present in this change's ancestry
+        // (either before it opened or after a rebase), falling back to closure
+        // time when commit objects cannot be inspected. Defer this check until
+        // after a supersession signal matches so unrelated historical changes
+        // do not spawn `git merge-base --is-ancestor`.
+        let candidate_commit = candidate
+            .closure
+            .as_ref()
+            .and_then(|closure| closure.integrated_commit.as_deref());
+        let excluded_as_ancestor = match candidate_commit {
+            Some(commit) if cache.has_git => match cache.is_ancestor(commit, effective_base) {
+                Some(true) => true,
+                anc_of_base => {
+                    let anc_of_head = active_head.and_then(|head| cache.is_ancestor(commit, head));
+                    match (anc_of_base, anc_of_head) {
+                        (Some(true), _) | (_, Some(true)) => true,
+                        (Some(false), _) | (_, Some(false)) => false,
+                        (None, None) => candidate
+                            .closure
+                            .as_ref()
+                            .is_some_and(|closure| closure.created_at <= state.opened_at),
+                    }
+                }
+            },
+            _ => candidate
+                .closure
+                .as_ref()
+                .is_some_and(|closure| closure.created_at <= state.opened_at),
+        };
+        if excluded_as_ancestor {
+            continue;
+        }
+
+        let reason_count = reasons.len();
+        scored.push((
+            ref_match,
+            reason_count,
+            overlap_count,
+            SupersessionCandidate {
+                change_id: candidate.change_id.clone(),
+                reasons,
+            },
+        ));
     }
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -1247,6 +1254,78 @@ mod tests {
                 .any(|cmd| cmd.contains("--abandoned --cleanup")),
             "live claim must suppress cleanup suggestion: {:?}",
             live_row.suggested_commands
+        );
+    }
+
+    #[test]
+    fn unrelated_integrated_changes_skip_git_ancestry_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = init_repo(&tmp);
+        let b0 = gitio::rev_parse(&root, "HEAD").unwrap();
+
+        std::fs::write(root.join("closed.rs"), "closed\n").unwrap();
+        gitio::git(&root, &["add", "closed.rs"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "closed work"]).unwrap();
+        let closed_head = gitio::rev_parse(&root, "HEAD").unwrap();
+
+        let wt = tmp.path().join("wt-unrelated");
+        gitio::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "arc/unrelated",
+                wt.to_str().unwrap(),
+                &b0,
+            ],
+        )
+        .unwrap();
+        std::fs::write(wt.join("open.rs"), "open\n").unwrap();
+        gitio::git(&wt, &["add", "open.rs"]).unwrap();
+        gitio::git(&wt, &["commit", "-m", "open work"]).unwrap();
+        let open_head = gitio::rev_parse(&wt, "HEAD").unwrap();
+
+        let now = Utc::now();
+        let opened = now - chrono::Duration::days(1);
+        let mut closed = integrated_state(
+            "chg-closed",
+            "arc/closed",
+            "master",
+            &b0,
+            &closed_head,
+            opened,
+            now,
+        );
+        closed.patchsets[0].footprint = Some(crate::model::PatchsetFootprint {
+            files: 1,
+            insertions: 1,
+            deletions: 0,
+            paths: vec!["closed.rs".to_string()],
+        });
+        let open = open_state(
+            "chg-open",
+            "arc/unrelated",
+            "master",
+            &b0,
+            Some(&wt),
+            opened,
+        );
+
+        let mut cache = GitCache::new(&root, true);
+        let candidates = find_supersession_candidates(
+            &open,
+            &["open.rs".to_string()],
+            &b0,
+            Some(&open_head),
+            &[&closed],
+            &mut cache,
+        );
+        assert!(candidates.is_empty());
+        assert!(
+            cache.ancestors.is_empty(),
+            "unrelated integrated change must not trigger git ancestry probes: {:?}",
+            cache.ancestors
         );
     }
 }
