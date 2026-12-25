@@ -333,9 +333,16 @@ fn milestones_are_pull_only() {
         ],
     );
     let read = |args: &[&str]| {
-        without_timestamps(&without_clock(&stdout_any_status(
+        let read = without_timestamps(&without_clock(&stdout_any_status(
             repo.arc(&repo.root).args(args),
-        )))
+        )));
+        // Named only when the session's last journal write and last activity
+        // fall in different seconds, which either write can change.
+        read.replace(r#""last_session_activity":"<ts>","#, "")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("last journal write: "))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let reads = [
         &["status", &change][..],
