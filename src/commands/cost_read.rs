@@ -63,6 +63,42 @@ fn may_assign(value: &Value) -> bool {
     )
 }
 
+/// The names of every record a `CostRead` of `store` would open, digested.
+/// Records are immutable once published, so an equal frontier is an equal
+/// ledger. `None` when some directory cannot be listed.
+pub fn frontier(store: &Store) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let names = |dir: &std::path::Path| -> Option<Vec<std::ffi::OsString>> {
+        let mut names = match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+                .ok()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return None,
+        };
+        names.sort();
+        Some(names)
+    };
+    let mut digest = Sha256::new();
+    let mut add = |dir: &std::path::Path| -> Option<()> {
+        digest.update(dir.as_os_str().as_encoded_bytes());
+        for name in names(dir)? {
+            digest.update([0]);
+            digest.update(name.as_encoded_bytes());
+        }
+        digest.update([0, 0]);
+        Some(())
+    };
+    add(&store.root.join("imports"))?;
+    add(&store.root.join("repository/events"))?;
+    let changes = store.root.join("changes");
+    for change in names(&changes)? {
+        add(&changes.join(change).join("events"))?;
+    }
+    Some(hex::encode(digest.finalize()))
+}
+
 impl<'a> CostRead<'a> {
     pub fn new(store: &'a Store) -> Self {
         let mut gaps = Vec::new();

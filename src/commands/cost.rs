@@ -751,18 +751,16 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
     }
     .found;
     let store = ctx.store()?;
-    let mut owned_snapshot = None;
-    let ledger_snapshot =
-        backends.ledger_snapshot(&store, !query.tags.is_empty(), &mut owned_snapshot);
+    let ledger_snapshot = backends.ledger_snapshot(&store, !query.tags.is_empty());
     let events: &[Event] = &ledger_snapshot.repository;
     let subjects = &ledger_snapshot.subjects;
-    let mut selection = select_query(ctx, ledger_snapshot, query)?;
+    let mut selection = select_query(ctx, &ledger_snapshot, query)?;
     qualify_ledger(&mut selection, &ledger_snapshot.gaps);
     let assigned = assign(ctx, &mut selection, events);
     if !selection.readable && assigned.runs.is_empty() && assigned.sessions.is_empty() {
         bail!("cost target has no readable metadata");
     }
-    let ledger = read_ledger(ledger_snapshot, &selection, &assigned);
+    let ledger = read_ledger(&ledger_snapshot, &selection, &assigned);
     let Assigned {
         runs,
         sessions,
@@ -2517,8 +2515,9 @@ pub(crate) fn backend_sets() -> usize {
 
 /// A read-only snapshot of the ledger's repository events, per-change events,
 /// subjects, gaps, and liveness probe. Single-target queries build one once
-/// and borrow slices from it; batched `note_cost` runs build it once on
-/// [`Backends`] and share it across every noted change.
+/// and borrow slices from it; batched `note_cost` runs hold one on
+/// [`Backends`] and share it across noted changes while the ledger stands
+/// still.
 struct LedgerSnapshot {
     store_root: std::path::PathBuf,
     repository: Vec<Event>,
@@ -2577,6 +2576,12 @@ impl LedgerSnapshot {
     }
 }
 
+/// A snapshot and the ledger frontier it was read at.
+struct SharedLedger {
+    frontier: String,
+    snapshot: std::sync::Arc<LedgerSnapshot>,
+}
+
 /// The tapes backends one cost command reads every session through, by
 /// harness, built at its first read. Every worker thread and every change
 /// the command reads shares them, so a store's walk, its catalog and its
@@ -2586,7 +2591,7 @@ impl LedgerSnapshot {
 pub(super) struct Backends {
     stores: std::sync::OnceLock<BTreeMap<String, Vec<Box<dyn agent_tapes_core::backend::Backend>>>>,
     notes: Option<batch::Batch>,
-    ledger: Option<std::sync::OnceLock<LedgerSnapshot>>,
+    ledger: Option<std::sync::Mutex<Option<SharedLedger>>>,
 }
 
 impl Backends {
@@ -2594,24 +2599,43 @@ impl Backends {
         let share = changes > 1;
         Self {
             notes: share.then(batch::Batch::default),
-            ledger: share.then(std::sync::OnceLock::new),
+            ledger: share.then(Default::default),
             ..Self::default()
         }
     }
 
-    fn ledger_snapshot<'a>(
-        &'a self,
+    /// The ledger as it stands now. A batch reuses the last snapshot until a
+    /// record is published, so each change is still measured against the
+    /// ledger of its own turn.
+    fn ledger_snapshot(
+        &self,
         store: &Store,
         load_rewrites: bool,
-        owned: &'a mut Option<LedgerSnapshot>,
-    ) -> &'a LedgerSnapshot {
-        if let Some(shared) = self.ledger.as_ref().filter(|_| !load_rewrites) {
-            let held = shared.get_or_init(|| LedgerSnapshot::read(store, self, false));
-            if held.store_root == store.root {
-                return held;
-            }
+    ) -> std::sync::Arc<LedgerSnapshot> {
+        let read = || std::sync::Arc::new(LedgerSnapshot::read(store, self, load_rewrites));
+        let Some(shared) = self.ledger.as_ref().filter(|_| !load_rewrites) else {
+            return read();
+        };
+        // Taken before the read: a record published during it moves the next
+        // frontier, never this one.
+        let Some(frontier) = cost_read::frontier(store) else {
+            return read();
+        };
+        let mut held = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = held
+            .as_ref()
+            .filter(|held| held.frontier == frontier && held.snapshot.store_root == store.root)
+        {
+            return held.snapshot.clone();
         }
-        owned.insert(LedgerSnapshot::read(store, self, load_rewrites))
+        let snapshot = read();
+        *held = Some(SharedLedger {
+            frontier,
+            snapshot: snapshot.clone(),
+        });
+        snapshot
     }
 
     fn of(&self, harness: &str) -> &[Box<dyn agent_tapes_core::backend::Backend>] {
@@ -9544,7 +9568,7 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
 
         let tmp = tempfile::TempDir::new().unwrap();
         let store = Store::for_tests(&tmp.path().join("store"));
-        for change_id in ["chg-note-a", "chg-note-b"] {
+        let open = |change_id: &str| {
             let mut opened = LocalEvent::draft(
                 serde_json::from_value(json!({
                     "schema_version": crate::model::SCHEMA_VERSION,
@@ -9564,25 +9588,23 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
                 .unwrap(),
             );
             store.append_local_event(&mut opened).unwrap();
-        }
+        };
+        open("chg-note-a");
+        open("chg-note-b");
 
         let shared = Backends::for_notes(2);
-        let mut owned_a = None;
-        let mut owned_b = None;
-        let snap_a = shared.ledger_snapshot(&store, false, &mut owned_a);
-        let snap_b = shared.ledger_snapshot(&store, false, &mut owned_b);
-        let ptr_a: *const LedgerSnapshot = snap_a;
-        assert!(std::ptr::eq(snap_a, snap_b));
-        assert_eq!(snap_a.change_ids, vec!["chg-note-a", "chg-note-b"]);
-        let expected_ids = snap_a.change_ids.clone();
-        assert!(owned_a.is_none());
-        assert!(owned_b.is_none());
+        let first = shared.ledger_snapshot(&store, false);
+        let again = shared.ledger_snapshot(&store, false);
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert_eq!(first.change_ids, ["chg-note-a", "chg-note-b"]);
 
-        let unshared = Backends::default();
-        let mut owned_c = None;
-        let snap_c = unshared.ledger_snapshot(&store, false, &mut owned_c);
-        assert!(!std::ptr::eq(ptr_a, snap_c));
-        assert_eq!(snap_c.change_ids, expected_ids);
-        assert!(owned_c.is_some());
+        // A record published between two changes is read by the second.
+        open("chg-note-c");
+        let moved = shared.ledger_snapshot(&store, false);
+        assert_eq!(moved.change_ids, ["chg-note-a", "chg-note-b", "chg-note-c"]);
+
+        let unshared = Backends::default().ledger_snapshot(&store, false);
+        assert!(!std::sync::Arc::ptr_eq(&moved, &unshared));
+        assert_eq!(unshared.change_ids, moved.change_ids);
     }
 }
