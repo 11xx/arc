@@ -190,14 +190,18 @@ impl Scanner {
                                 .parse::<Ipv6Addr>()
                                 .ok()
                                 .map(|address| (trimmed, address))
-                        } else if followed_by_path_delim {
-                            let (trimmed, _) = run.rsplit_once(':')?;
+                        } else {
+                            // The last component is a name when a path
+                            // delimiter follows it or it is too long for an
+                            // address group.
+                            let (trimmed, last) = run.rsplit_once(':')?;
+                            if !followed_by_path_delim && last.len() <= 4 {
+                                return None;
+                            }
                             trimmed
                                 .parse::<Ipv6Addr>()
                                 .ok()
                                 .map(|address| (trimmed, address))
-                        } else {
-                            None
                         }
                     })
                     .filter(|(_, address)| private_v6(*address));
@@ -531,6 +535,10 @@ mod tests {
         assert_eq!(
             scanner.strip("scp fd12:3456::1:deadbeef.txt\n"),
             "scp [private address]:deadbeef.txt\n"
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456::1:deadbeef and via:fe80::1:12345\n"),
+            "scp [private address]:deadbeef and via:[private address]:12345\n"
         );
         assert_eq!(
             scanner.strip("scp fd12:3456::1:20261225-notes.md\n"),

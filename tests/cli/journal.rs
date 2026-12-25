@@ -12175,6 +12175,42 @@ fn promote_files_the_write_with_its_own_identity() {
     assert!(doctored.contains("problems:\n  (none)"), "{doctored}");
 }
 
+/// Recovery can finish a promotion whose outbox entry is still there. Filing
+/// that entry again acknowledges the note instead of publishing it twice, and
+/// a different note written in the same second is still filed.
+#[test]
+fn promoting_an_entry_recovery_already_filed_does_not_duplicate_it() {
+    let repo = Repo::new();
+    let sealed = unwritable_journal(&repo);
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_JOURNAL_DIR", &sealed)
+            .args(["journal", "todo", "sealed", "--body-file", "-"])
+            .write_stdin("deferred once\n"),
+    );
+    reopen(&sealed);
+    let entry = outbox(&repo).join(&spool_files(&repo)[0]);
+    let kept = fs::read_to_string(&entry).unwrap();
+    let promote = || {
+        stdout(repo.arc(&repo.root).env("ARC_JOURNAL_DIR", &sealed).args([
+            "journal",
+            "spool",
+            "--promote",
+        ]))
+    };
+    promote();
+
+    fs::write(&entry, &kept).unwrap();
+    let again = promote();
+    assert!(again.contains("already filed"), "{again}");
+    assert_eq!(journal_events(&sealed).len(), 1);
+    assert!(spool_files(&repo).is_empty());
+
+    fs::write(&entry, kept.replace("deferred once", "deferred twice")).unwrap();
+    promote();
+    assert_eq!(journal_events(&sealed).len(), 2);
+}
+
 /// A spool file arc cannot read is the only copy of that write, so it is
 /// reported and left where it is rather than dropped.
 #[test]

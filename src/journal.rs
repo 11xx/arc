@@ -4390,6 +4390,16 @@ fn commit_exchange_transaction(hot: &Path) -> Result<()> {
     if let Some(delta) = &pending.events_delta {
         validate_prepared_delta(hot, delta)?;
     } else {
+        // An intent that lost its payload must not publish an empty log over
+        // the one it recorded.
+        if pending.events.is_empty()
+            && pending
+                .events_basis
+                .as_deref()
+                .is_some_and(|basis| !basis.is_empty())
+        {
+            bail!("invalid pending journal exchange: carries no event log or delta");
+        }
         validate_prepared_log(hot, &pending.events, pending.events_basis.as_deref())?;
     }
     if let Some(commit) = &pending.promotion {
@@ -4635,13 +4645,19 @@ fn apply_events_delta_to_path(
     write_tail: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
 ) -> Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
     let mut current = Vec::new();
     file.read_to_end(&mut current)
         .with_context(|| format!("cannot read {}", path.display()))?;
@@ -5084,13 +5100,21 @@ fn exchange_body_digest(
     path.is_file().then(|| body_digest(&path)).transpose()
 }
 
-/// Publish complete bytes by rename, preserving permissions and syncing the directory.
+/// Publish complete bytes by rename, preserving permissions and syncing the
+/// directory, and its parent when the directory is new: an intent has to
+/// survive a power loss before the write it covers begins.
 fn publish_exchange_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let dir = path
         .parent()
         .context("journal exchange file has no parent")?;
+    let new_dir = !dir.is_dir();
     std::fs::create_dir_all(dir)?;
+    if new_dir {
+        if let Some(parent) = dir.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
     let staging = dir.join(format!(".exchange-{}.tmp", ulid::Ulid::new()));
     let mut created = false;
     let result = (|| -> Result<()> {
@@ -5513,6 +5537,37 @@ fn read_spooled(path: &Path) -> Result<SpooledWrite> {
     Ok(spooled)
 }
 
+/// The artifact an earlier promotion of this same spool entry already filed.
+///
+/// A promotion interrupted after its body landed is completed by recovery while
+/// the outbox still holds the entry. The entry matches a recorded event that
+/// differs only in the allocated name and the carrier, and whose body is still
+/// the spooled one.
+fn already_promoted(journal: &Path, spooled: &SpooledWrite) -> Result<Option<String>> {
+    let Some(body) = &spooled.body else {
+        return Ok(None);
+    };
+    let identity = |event: &JournalEvent| -> Result<serde_json::Value> {
+        let mut event = event.clone();
+        event.file = None;
+        event.promoted_by = None;
+        Ok(serde_json::to_value(event)?)
+    };
+    let wanted = identity(&spooled.event)?;
+    for event in read_events(journal)? {
+        let Some(file) = event.file.clone() else {
+            continue;
+        };
+        if event.ts != spooled.event.ts || identity(&event)? != wanted {
+            continue;
+        }
+        if std::fs::read_to_string(journal.join(&file)).is_ok_and(|filed| filed == *body) {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
 /// File one spooled write through the recoverable journal transaction.
 fn promote_one(
     ctx: &Ctx,
@@ -5532,6 +5587,12 @@ fn promote_one(
         ) {
             bail!("{existing}; source item already filed");
         }
+    }
+    if let Some(file) = already_promoted(journal, spooled)? {
+        return Ok(format!(
+            " -> {} (already filed)",
+            journal.join(file).display()
+        ));
     }
     for attachment in &spooled.attachments {
         let (id, _) = attachment.validate_and_decode()?;
@@ -31812,6 +31873,46 @@ mod durability_and_naming_tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&key));
+    }
+
+    #[test]
+    fn an_intent_without_an_event_payload_never_replaces_the_recorded_log() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let log = "{\"schema\":\"x\"}\n";
+        std::fs::write(dir.join("events.jsonl"), log).unwrap();
+        std::fs::create_dir(dir.join("exchange")).unwrap();
+        std::fs::write(
+            exchange_pending_path(dir),
+            serde_json::json!({"bodies": [], "events_basis": log}).to_string(),
+        )
+        .unwrap();
+        let error = super::commit_exchange_transaction(dir).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no event log or delta"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+            log
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_delta_writer_refuses_a_symlinked_log() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("events.jsonl")).unwrap();
+        let delta = EventsDelta {
+            basis_len: 0,
+            basis_sha256: events_digest(b""),
+            appended: "{}\n".to_string(),
+        };
+        assert!(apply_events_delta(dir, &delta).is_err());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "");
     }
 
     #[test]
