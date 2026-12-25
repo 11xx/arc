@@ -101,10 +101,9 @@ impl Roots {
 
 pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
     let root = Store::resolve_root(&ctx.cwd)?;
-    let local_repository_id = Store::repository_id_at(&root)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let repo_id_result = Store::repository_id_at(&root);
+    let malformed_store_config = repo_id_result.is_err();
+    let local_repository_id = repo_id_result.ok().flatten().unwrap_or_default();
     let mut problems: Vec<Finding> = crate::git_health::problems(&ctx.cwd)
         .into_iter()
         .map(|finding| Finding {
@@ -113,7 +112,7 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
         })
         .collect();
     let mut advice = Vec::new();
-    if Store::repository_id_at(&root).is_err() {
+    if malformed_store_config {
         problems.push(Finding {
             code: "malformed-store-config",
             detail: root.join("config.json").display().to_string(),
@@ -123,72 +122,92 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
     let mut states = BTreeMap::new();
     let mut readable = BTreeMap::new();
     let mut known_patchsets = BTreeMap::<String, Vec<String>>::new();
-    let store = ctx.store()?;
-    let (repository_events, scope) = match store.read() {
-        Ok(read) => (
-            read.repository_events().unwrap_or_default().to_vec(),
-            read.scope().cloned(),
-        ),
-        Err(error) => (Vec::new(), Err(error)),
+    // Open read-only without creating store directories or bailing early when
+    // config.json is malformed.
+    let store = match Store::discover_existing_for_reading(&ctx.cwd) {
+        Ok(mut store) => {
+            if let Some(store) = store.as_mut() {
+                if let Ok(top) = gitio::toplevel(&ctx.cwd) {
+                    store.review_clearance = crate::policy::load(&top)
+                        .map(|policy| policy.policy.review_clearance)
+                        .unwrap_or(crate::policy::ReviewClearance::Assessed);
+                }
+            }
+            store
+        }
+        Err(_) if malformed_store_config => None,
+        Err(error) => return Err(error),
     };
+    let mut repository_events = Vec::new();
     // An unreadable map supplies no proof. Keep inspecting the original
     // revisions and report the failure alongside physical record problems.
     let mut rewrites = crate::rewrite::RewriteMap::default();
-    let mut admitted_error = None;
-    match scope {
-        Ok(scope) => {
-            match crate::rewrite::RewriteMap::admitted(&repository_events, &scope) {
-                Ok(map) => rewrites = map,
-                Err(error) => admitted_error = Some(error),
-            }
-            inspect_changes(
-                ChangeInspection {
-                    cwd: &ctx.cwd,
-                    local_repository_id: &local_repository_id,
-                    rewrites: &rewrites,
-                    repository_events: &repository_events,
-                    scope,
-                    review_clearance: store.review_clearance,
-                },
-                &root,
-                &mut problems,
-                &mut advice,
-                Inspected {
-                    states: &mut states,
-                    readable: &mut readable,
-                    patchsets: &mut known_patchsets,
-                },
-            )?;
-        }
-        Err(error) => problems.push(Finding {
-            code: "authorization-policy-unreadable",
-            detail: format!("cannot inspect change authorization: {error:#}"),
-        }),
-    }
-    // Before anything that reads them: a malformed repository event must be
-    // reported as the problem it is, not surface as a fatal error inside
-    // whatever happened to read it first — which is what doctor exists to
-    // prevent for every other kind of event.
-    let unfinished_provisional_integrations =
-        match super::provisional::pending_transitions(&ctx.cwd, &store) {
-            Ok(transitions) => {
-                for transition in &transitions {
-                    problems.push(Finding {
-                        code: "unfinished-provisional-integration",
-                        detail: transition.describe(),
-                    });
-                }
-                transitions
-            }
-            Err(error) => {
-                problems.push(Finding {
-                    code: "unreadable-provisional-intent",
-                    detail: format!("{error:#}"),
-                });
-                Vec::new()
-            }
+    let mut unfinished_provisional_integrations = Vec::new();
+    if let Some(store) = store.as_ref() {
+        let (events, scope) = match store.read() {
+            Ok(read) => (
+                read.repository_events().unwrap_or_default().to_vec(),
+                read.scope().cloned(),
+            ),
+            Err(error) => (Vec::new(), Err(error)),
         };
-    inspect_repository_events(&ctx.cwd, &store, admitted_error, &mut problems);
+        repository_events = events;
+        let mut admitted_error = None;
+        match scope {
+            Ok(scope) => {
+                match crate::rewrite::RewriteMap::admitted(&repository_events, &scope) {
+                    Ok(map) => rewrites = map,
+                    Err(error) => admitted_error = Some(error),
+                }
+                inspect_changes(
+                    ChangeInspection {
+                        cwd: &ctx.cwd,
+                        local_repository_id: &local_repository_id,
+                        rewrites: &rewrites,
+                        repository_events: &repository_events,
+                        scope,
+                        review_clearance: store.review_clearance,
+                    },
+                    &root,
+                    &mut problems,
+                    &mut advice,
+                    Inspected {
+                        states: &mut states,
+                        readable: &mut readable,
+                        patchsets: &mut known_patchsets,
+                    },
+                )?;
+            }
+            Err(error) => problems.push(Finding {
+                code: "authorization-policy-unreadable",
+                detail: format!("cannot inspect change authorization: {error:#}"),
+            }),
+        }
+        // Before anything that reads them: a malformed repository event must be
+        // reported as the problem it is, not surface as a fatal error inside
+        // whatever happened to read it first, which is what doctor exists to
+        // prevent for every other kind of event.
+        unfinished_provisional_integrations =
+            match super::provisional::pending_transitions(&ctx.cwd, store) {
+                Ok(transitions) => {
+                    for transition in &transitions {
+                        problems.push(Finding {
+                            code: "unfinished-provisional-integration",
+                            detail: transition.describe(),
+                        });
+                    }
+                    transitions
+                }
+                Err(error) => {
+                    problems.push(Finding {
+                        code: "unreadable-provisional-intent",
+                        detail: format!("{error:#}"),
+                    });
+                    Vec::new()
+                }
+            };
+        inspect_repository_events(&ctx.cwd, store, admitted_error, &mut problems);
+    }
     inspect_dangling_revisions(
         &ctx.cwd,
         &repository_events,
@@ -198,10 +217,12 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
         &mut advice,
     )?;
     inspect_refs(ctx, &states, &known_patchsets, &mut advice)?;
-    inspect_retention(ctx, &store, &mut problems, &mut advice)?;
-    inspect_custody(&store, &mut problems, &mut advice);
-    inspect_receipts(&store, &states, &mut advice);
-    inspect_candidates(ctx, &store, &mut problems, &mut advice)?;
+    if let Some(store) = store.as_ref() {
+        inspect_retention(ctx, store, &mut problems, &mut advice)?;
+        inspect_custody(store, &mut problems, &mut advice);
+        inspect_receipts(store, &states, &mut advice);
+        inspect_candidates(ctx, store, &mut problems, &mut advice)?;
+    }
     // Doctor diagnoses the invoking checkout, including uncommitted
     // declarations and tracked files. A change's target would hide local
     // mistakes until they reached that branch.
@@ -262,26 +283,31 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
     // Debt standing is judged as every other view reads it: the store's
     // states follow recorded rewrites and carry the review context, where the
     // states above keep recorded revisions for the dangling-object checks.
-    match store.readable_states() {
-        Ok(ledger) => {
-            inspect_debt(ctx, &ledger, &mut advice)?;
-            inspect_clearance(&ledger, &mut advice);
+    if let Some(store) = store.as_ref() {
+        match store.readable_states() {
+            Ok(ledger) => {
+                inspect_debt(ctx, &ledger, &mut advice)?;
+                inspect_clearance(&ledger, &mut advice);
+            }
+            Err(error) => advice.push(Finding {
+                code: "debt-unjudged",
+                detail: format!("outstanding debt cannot be counted: {error:#}"),
+            }),
         }
-        Err(error) => advice.push(Finding {
-            code: "debt-unjudged",
-            detail: format!("outstanding debt cannot be counted: {error:#}"),
-        }),
     }
     inspect_hold_releases(&readable, &mut advice);
-    let replica = match crate::replica::status(&store) {
-        Ok(status) => Some(status),
-        Err(error) => {
-            problems.push(Finding {
-                code: "invalid-replica-state",
-                detail: format!("{error:#}"),
-            });
-            None
-        }
+    let replica = match store.as_ref() {
+        Some(store) => match crate::replica::status(store) {
+            Ok(status) => Some(status),
+            Err(error) => {
+                problems.push(Finding {
+                    code: "invalid-replica-state",
+                    detail: format!("{error:#}"),
+                });
+                None
+            }
+        },
+        None => None,
     };
     let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
     inspect_worktree_accounting(
@@ -320,6 +346,10 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
         report.roots.render();
         match &report.replica {
             Some(replica) => crate::replica::render_status(replica),
+            None if malformed_store_config => {
+                println!("replica: unavailable (see malformed-store-config problem)")
+            }
+            None if store.is_none() => println!("replica: none (no store initialized)"),
             None => println!("replica: unavailable (see invalid-replica-state problem)"),
         }
         render("problems", &report.problems);
@@ -602,7 +632,20 @@ fn inspect_change(
             });
             continue;
         }
-        misfiled |= event.event_id != event_id || event.change_id != change_id;
+        if event.event_id != event_id || event.change_id != change_id {
+            problems.push(Finding {
+                code: "invalid-event-envelope",
+                detail: format!(
+                    "{}: expected event {} in change {}, found event {} in change {}",
+                    path.display(),
+                    event_id,
+                    change_id,
+                    event.event_id,
+                    event.change_id
+                ),
+            });
+            misfiled = true;
+        }
         has_open |= matches!(event.payload, Payload::ChangeOpened { .. });
         events.push(event);
     }
@@ -1494,7 +1537,7 @@ fn inspect_closed_worktrees(
     let registered = inventory
         .lines()
         .filter_map(|line| line.strip_prefix("worktree "))
-        .map(str::to_string)
+        .map(|path| config::resolved(Path::new(path)))
         .collect::<BTreeSet<_>>();
     // A change opened in place records the primary checkout, which is
     // registered for as long as the repository is and is not a worktree
@@ -1506,10 +1549,11 @@ fn inspect_closed_worktrees(
         let (Some(closure), Some(worktree)) = (&state.closure, &state.worktree) else {
             continue;
         };
-        if primary.as_deref() == Some(config::resolved(Path::new(worktree)).as_path()) {
+        let resolved_worktree = config::resolved(Path::new(worktree));
+        if primary.as_deref() == Some(resolved_worktree.as_path()) {
             continue;
         }
-        if registered.contains(worktree) {
+        if registered.contains(&resolved_worktree) {
             let outcome = match closure.outcome {
                 Closure::Integrated => "integrated",
                 Closure::Abandoned => "abandoned",

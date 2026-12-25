@@ -18,6 +18,7 @@ pub const STALE_ARTIFACT_DAYS: u64 = 14;
 const MAX_OVERLAP_PATHS: usize = 5;
 const MAX_SUPERSESSION_CANDIDATES: usize = 3;
 const MAX_INTEGRATED_DIFF_SCANS: usize = 20;
+const MAX_CHERRY_SCANS: usize = 16;
 const SECS_PER_DAY: i64 = 86_400;
 
 /// Advisory disposition evidence projected alongside `arc catchup`.
@@ -49,6 +50,10 @@ pub struct ChangeDisposition {
     pub claim_liveness: &'static str,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_drift_commits: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cherry_absorbed_commits: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cherry_unique_commits: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_path_overlap: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -86,9 +91,12 @@ struct GitCache<'a> {
     has_git: bool,
     branch_heads: HashMap<String, Option<String>>,
     ahead_counts: HashMap<(String, String), Option<usize>>,
+    merge_bases: HashMap<(String, String), Option<String>>,
+    ancestors: HashMap<(String, String), Option<bool>>,
     diff_paths: HashMap<(String, String), Option<Vec<String>>>,
     integrated_paths: HashMap<String, Option<Vec<String>>>,
     integrated_diff_scans: usize,
+    cherry_scans: usize,
 }
 
 impl<'a> GitCache<'a> {
@@ -98,9 +106,12 @@ impl<'a> GitCache<'a> {
             has_git,
             branch_heads: HashMap::new(),
             ahead_counts: HashMap::new(),
+            merge_bases: HashMap::new(),
+            ancestors: HashMap::new(),
             diff_paths: HashMap::new(),
             integrated_paths: HashMap::new(),
             integrated_diff_scans: 0,
+            cherry_scans: 0,
         }
     }
 
@@ -132,6 +143,75 @@ impl<'a> GitCache<'a> {
         count
     }
 
+    fn merge_base(&mut self, a: &str, b: &str) -> Option<String> {
+        if !self.has_git || a.is_empty() || b.is_empty() {
+            return None;
+        }
+        if a == b {
+            return Some(a.to_string());
+        }
+        let key = (a.to_string(), b.to_string());
+        if let Some(cached) = self.merge_bases.get(&key) {
+            return cached.clone();
+        }
+        let base = gitio::merge_base(self.cwd, a, b).ok();
+        self.merge_bases.insert(key, base.clone());
+        base
+    }
+
+    fn is_ancestor(&mut self, ancestor: &str, descendant: &str) -> Option<bool> {
+        if !self.has_git || ancestor.is_empty() || descendant.is_empty() {
+            return None;
+        }
+        if ancestor == descendant {
+            return Some(true);
+        }
+        let key = (ancestor.to_string(), descendant.to_string());
+        if let Some(cached) = self.ancestors.get(&key) {
+            return *cached;
+        }
+        let result = gitio::is_ancestor(self.cwd, ancestor, descendant).ok();
+        self.ancestors.insert(key, result);
+        result
+    }
+
+    fn cherry_counts(&mut self, target_head: &str, active_head: &str) -> Option<(usize, usize)> {
+        if !self.has_git
+            || target_head.is_empty()
+            || active_head.is_empty()
+            || target_head == active_head
+            || self.cherry_scans >= MAX_CHERRY_SCANS
+        {
+            return None;
+        }
+        self.cherry_scans += 1;
+        let out = gitio::git(self.cwd, &["cherry", target_head, active_head]).ok()?;
+        let mut absorbed = 0usize;
+        let mut unique = 0usize;
+        for line in out.lines() {
+            if line.starts_with("- ") {
+                absorbed += 1;
+            } else if line.starts_with("+ ") {
+                unique += 1;
+            }
+        }
+        Some((absorbed, unique))
+    }
+
+    fn is_worktree_dirty(&self, state: &ChangeState) -> bool {
+        if !self.has_git {
+            return false;
+        }
+        let Some(worktree) = state.worktree.as_deref() else {
+            return false;
+        };
+        let path = Path::new(worktree);
+        if !path.is_dir() {
+            return false;
+        }
+        matches!(gitio::worktree_dirt(path), Ok((dirty, untracked)) if dirty > 0 || untracked > 0)
+    }
+
     fn changed_paths(&mut self, base: &str, head: &str) -> Option<Vec<String>> {
         if !self.has_git || base.is_empty() || head.is_empty() || base == head {
             return None;
@@ -145,8 +225,20 @@ impl<'a> GitCache<'a> {
         paths
     }
 
-    fn change_paths(&mut self, state: &ChangeState) -> Vec<String> {
+    fn change_paths(&mut self, state: &ChangeState, target_head: Option<&str>) -> Vec<String> {
+        let live_head = self.branch_head(&state.branch);
         if let Some(patchset) = state.latest_patchset() {
+            if let Some(live) = live_head.as_deref() {
+                if !live.is_empty() && live != patchset.head {
+                    let diff_base = target_head
+                        .and_then(|target| self.merge_base(target, live))
+                        .unwrap_or_else(|| state.base.clone());
+                    if live == diff_base {
+                        return Vec::new();
+                    }
+                    return self.changed_paths(&diff_base, live).unwrap_or_default();
+                }
+            }
             if let Some(footprint) = &patchset.footprint {
                 if !footprint.paths.is_empty() {
                     return footprint.paths.clone();
@@ -164,13 +256,16 @@ impl<'a> GitCache<'a> {
             }
             return Vec::new();
         }
-        let Some(head) = self.branch_head(&state.branch) else {
+        let Some(live) = live_head else {
             return Vec::new();
         };
-        if head == state.base {
+        let diff_base = target_head
+            .and_then(|target| self.merge_base(target, &live))
+            .unwrap_or_else(|| state.base.clone());
+        if live == diff_base {
             return Vec::new();
         }
-        self.changed_paths(&state.base, &head).unwrap_or_default()
+        self.changed_paths(&diff_base, &live).unwrap_or_default()
     }
 
     fn integrated_paths(&mut self, state: &ChangeState) -> Vec<String> {
@@ -297,61 +392,94 @@ fn evaluate_change(
     let liveness = claim_liveness(state, now);
 
     let target_head = cache.branch_head(&state.target_branch);
+    let active_head = cache.branch_head(&state.branch).or_else(|| {
+        state
+            .latest_patchset()
+            .map(|patchset| patchset.head.clone())
+    });
+    let effective_base = match (target_head.as_deref(), active_head.as_deref()) {
+        (Some(target), Some(head)) => cache
+            .merge_base(target, head)
+            .unwrap_or_else(|| state.base.clone()),
+        _ => state.base.clone(),
+    };
     let base_drift_commits = target_head
         .as_deref()
-        .and_then(|target| cache.ahead_count(&state.base, target));
+        .and_then(|target| cache.ahead_count(&effective_base, target));
     let drifted = base_drift_commits.is_some_and(|count| count > 0);
 
-    let change_head = state
-        .latest_patchset()
-        .map(|patchset| patchset.head.clone())
-        .or_else(|| cache.branch_head(&state.branch));
     let change_paths = if drifted || !integrated.is_empty() {
-        cache.change_paths(state)
+        cache.change_paths(state, target_head.as_deref())
     } else {
         Vec::new()
     };
 
-    let (target_path_overlap, range_diff_hint) = match (drifted, target_head, change_head) {
-        (true, Some(target), Some(head)) if head != state.base => {
-            let target_paths = cache
-                .changed_paths(&state.base, &target)
-                .unwrap_or_default();
-            let overlap = intersect_paths(&change_paths, &target_paths, MAX_OVERLAP_PATHS);
-            let hint = format!(
-                "git range-diff {}..{} {}..{} (or arc rebase {})",
-                short_rev(&state.base),
-                short_rev(&head),
-                short_rev(&state.base),
-                short_rev(&target),
-                state.change_id
-            );
-            (overlap, Some(hint))
-        }
-        _ => (Vec::new(), None),
-    };
+    let (target_path_overlap, range_diff_hint, cherry_absorbed_commits, cherry_unique_commits) =
+        match (drifted, target_head.as_deref(), active_head.as_deref()) {
+            (true, Some(target), Some(head)) if head != effective_base => {
+                let target_paths = cache
+                    .changed_paths(&effective_base, target)
+                    .unwrap_or_default();
+                let overlap = intersect_paths(&change_paths, &target_paths, MAX_OVERLAP_PATHS);
+                let hint = format!(
+                    "git range-diff {}..{} {}..{} (or arc rebase {})",
+                    short_rev(&effective_base),
+                    short_rev(head),
+                    short_rev(&effective_base),
+                    short_rev(target),
+                    state.change_id
+                );
+                let (absorbed, unique) = match cache.cherry_counts(target, head) {
+                    Some((absorbed, unique)) if absorbed > 0 => (Some(absorbed), Some(unique)),
+                    _ => (None, None),
+                };
+                (overlap, Some(hint), absorbed, unique)
+            }
+            _ => (Vec::new(), None, None, None),
+        };
+    let cherry_fully_absorbed =
+        cherry_absorbed_commits.is_some_and(|n| n > 0) && cherry_unique_commits == Some(0);
 
-    let supersession_candidates =
-        find_supersession_candidates(state, &change_paths, integrated, cache);
+    let supersession_candidates = find_supersession_candidates(
+        state,
+        &change_paths,
+        &effective_base,
+        active_head.as_deref(),
+        integrated,
+        cache,
+    );
 
     if age_days < STALE_CHANGE_DAYS
         && !drifted
+        && !cherry_fully_absorbed
         && (liveness == "live" || supersession_candidates.is_empty())
     {
         return None;
     }
 
+    let worktree_dirty = cache.is_worktree_dirty(state);
+    let top_is_path_overlap_only = supersession_candidates.first().is_some_and(|winner| {
+        !cherry_fully_absorbed
+            && winner
+                .reasons
+                .iter()
+                .all(|reason| reason.starts_with("overlapping paths"))
+    });
+    let allow_cleanup_suggestion = !worktree_dirty && !(age_days == 0 && top_is_path_overlap_only);
+
     let mut suggested_commands = Vec::new();
-    if let Some(winner) = supersession_candidates.first() {
-        suggested_commands.push(format!(
-            "arc close {} --abandoned --cleanup --superseded-by {}",
-            state.change_id, winner.change_id
-        ));
-    } else if age_days >= STALE_CHANGE_DAYS && liveness != "live" {
-        suggested_commands.push(format!(
-            "arc close {} --abandoned --cleanup",
-            state.change_id
-        ));
+    if allow_cleanup_suggestion {
+        if let Some(winner) = supersession_candidates.first() {
+            suggested_commands.push(format!(
+                "arc close {} --abandoned --cleanup --superseded-by {}",
+                state.change_id, winner.change_id
+            ));
+        } else if cherry_fully_absorbed || (age_days >= STALE_CHANGE_DAYS && liveness != "live") {
+            suggested_commands.push(format!(
+                "arc close {} --abandoned --cleanup",
+                state.change_id
+            ));
+        }
     }
     if drifted {
         suggested_commands.push(format!("arc rebase {}", state.change_id));
@@ -365,6 +493,8 @@ fn evaluate_change(
         age_days,
         claim_liveness: liveness,
         base_drift_commits,
+        cherry_absorbed_commits,
+        cherry_unique_commits,
         target_path_overlap,
         supersession_candidates,
         range_diff_hint,
@@ -372,13 +502,28 @@ fn evaluate_change(
     })
 }
 
+fn change_journal_refs(state: &ChangeState) -> BTreeSet<&str> {
+    let mut refs = BTreeSet::new();
+    if let Some(reference) = state.journal_ref.as_deref() {
+        refs.insert(normalize_artifact_ref(reference));
+    }
+    for patchset in &state.patchsets {
+        for link in &patchset.journal_refs {
+            refs.insert(normalize_artifact_ref(&link.file));
+        }
+    }
+    refs
+}
+
 fn find_supersession_candidates(
     state: &ChangeState,
     change_paths: &[String],
+    effective_base: &str,
+    active_head: Option<&str>,
     integrated: &[&ChangeState],
     cache: &mut GitCache<'_>,
 ) -> Vec<SupersessionCandidate> {
-    let open_journal = state.journal_ref.as_deref().map(normalize_artifact_ref);
+    let open_journals = change_journal_refs(state);
     let open_brief = state.latest_brief();
     let open_plan = open_brief
         .and_then(|brief| brief.plan_ref.as_deref())
@@ -391,16 +536,41 @@ fn find_supersession_candidates(
         if candidate.change_id == state.change_id {
             continue;
         }
+        // Exclude integrated changes already present in this change's ancestry
+        // (either before it opened or after a rebase), falling back to closure
+        // time when commit objects cannot be inspected.
+        let candidate_commit = candidate
+            .closure
+            .as_ref()
+            .and_then(|closure| closure.integrated_commit.as_deref());
+        let excluded_as_ancestor = match candidate_commit {
+            Some(commit) if cache.has_git => {
+                let anc_of_base = cache.is_ancestor(commit, effective_base);
+                let anc_of_head = active_head.and_then(|head| cache.is_ancestor(commit, head));
+                match (anc_of_base, anc_of_head) {
+                    (Some(true), _) | (_, Some(true)) => true,
+                    (Some(false), _) | (_, Some(false)) => false,
+                    (None, None) => candidate
+                        .closure
+                        .as_ref()
+                        .is_some_and(|closure| closure.created_at <= state.opened_at),
+                }
+            }
+            _ => candidate
+                .closure
+                .as_ref()
+                .is_some_and(|closure| closure.created_at <= state.opened_at),
+        };
+        if excluded_as_ancestor {
+            continue;
+        }
+
         let mut reasons = Vec::new();
         let mut ref_match = false;
-        if let (Some(open_ref), Some(cand_ref)) = (
-            open_journal,
-            candidate.journal_ref.as_deref().map(normalize_artifact_ref),
-        ) {
-            if open_ref == cand_ref {
-                reasons.push("same journal_ref".to_string());
-                ref_match = true;
-            }
+        if !open_journals.is_empty() && !open_journals.is_disjoint(&change_journal_refs(candidate))
+        {
+            reasons.push("same journal_ref".to_string());
+            ref_match = true;
         }
         let cand_brief = candidate.latest_brief();
         if let (Some(open_plan_ref), Some(cand_plan_ref)) = (
@@ -663,4 +833,329 @@ fn normalize_artifact_ref(raw: &str) -> &str {
 
 fn short_rev(rev: &str) -> &str {
     &rev[..rev.len().min(8)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ActorSource, Event, Payload, SCHEMA_VERSION};
+    use std::path::PathBuf;
+
+    fn make_event(change_id: &str, created_at: DateTime<Utc>, payload: Payload) -> Event {
+        Event {
+            schema_version: SCHEMA_VERSION,
+            event_id: crate::ids::new_event_id().unwrap(),
+            repository_id: "repo".into(),
+            change_id: change_id.into(),
+            actor: "tester".into(),
+            actor_source: Some(ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            model: None,
+            model_provenance: Default::default(),
+            harness: None,
+            session: None,
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            created_at,
+            payload,
+        }
+    }
+
+    fn open_state(
+        change_id: &str,
+        branch: &str,
+        target_branch: &str,
+        base: &str,
+        worktree: Option<&Path>,
+        opened_at: DateTime<Utc>,
+    ) -> ChangeState {
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": change_id,
+            "title": change_id,
+            "profile": "local",
+            "target_branch": target_branch,
+            "branch": branch,
+            "base": base,
+            "worktree": worktree.map(|p| p.display().to_string()),
+        }))
+        .unwrap();
+        crate::state::reduce(&[make_event(change_id, opened_at, opened)]).unwrap()
+    }
+
+    fn integrated_state(
+        change_id: &str,
+        branch: &str,
+        target_branch: &str,
+        base: &str,
+        head: &str,
+        opened_at: DateTime<Utc>,
+        closed_at: DateTime<Utc>,
+    ) -> ChangeState {
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": change_id,
+            "title": change_id,
+            "profile": "local",
+            "target_branch": target_branch,
+            "branch": branch,
+            "base": base,
+        }))
+        .unwrap();
+        let patchset: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-01",
+            "base": base,
+            "head": head,
+        }))
+        .unwrap();
+        let integrated = Payload::ChangeIntegrated {
+            authority_grant_event_id: None,
+            provisional_resolutions: Vec::new(),
+            integrated_commit: head.into(),
+            source_patchset_id: "ps-01".into(),
+            source_head: head.into(),
+            target_branch: target_branch.into(),
+            target_before: base.into(),
+            authorization: None,
+            already_contained: false,
+            shape: None,
+            started_at: None,
+            landing: None,
+            stage_timings: None,
+        };
+        crate::state::reduce(&[
+            make_event(change_id, opened_at, opened),
+            make_event(change_id, opened_at, patchset),
+            make_event(change_id, closed_at, integrated),
+        ])
+        .unwrap()
+    }
+
+    fn init_repo(tmp: &tempfile::TempDir) -> PathBuf {
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            vec!["init", "-b", "master"],
+            vec!["config", "user.name", "Tester"],
+            vec!["config", "user.email", "tester@example.invalid"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            gitio::git(&root, &args).unwrap();
+        }
+        std::fs::write(root.join("shared.rs"), "v0\n").unwrap();
+        gitio::git(&root, &["add", "."]).unwrap();
+        gitio::git(&root, &["commit", "-m", "initial"]).unwrap();
+        root
+    }
+
+    #[test]
+    fn rebased_change_excludes_ancestor_candidates_and_clears_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = init_repo(&tmp);
+        let b0 = gitio::rev_parse(&root, "HEAD").unwrap();
+
+        // Integrated change lands on master touching shared.rs.
+        std::fs::write(root.join("shared.rs"), "v1 from earlier\n").unwrap();
+        gitio::git(&root, &["add", "shared.rs"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "earlier change"]).unwrap();
+        let m1 = gitio::rev_parse(&root, "HEAD").unwrap();
+
+        // Open change originally recorded base = b0, but its live branch was
+        // rebased onto m1 and adds its own commit on shared.rs.
+        let wt = tmp.path().join("wt-rebased");
+        gitio::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "arc/rebased",
+                wt.to_str().unwrap(),
+                &m1,
+            ],
+        )
+        .unwrap();
+        std::fs::write(wt.join("shared.rs"), "v2 rebased\n").unwrap();
+        gitio::git(&wt, &["add", "shared.rs"]).unwrap();
+        gitio::git(&wt, &["commit", "-m", "rebased work"]).unwrap();
+
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(10);
+        let earlier = integrated_state("chg-earlier", "arc/earlier", "master", &b0, &m1, old, now);
+        let rebased = open_state("chg-rebased", "arc/rebased", "master", &b0, Some(&wt), old);
+
+        let mut states = BTreeMap::new();
+        states.insert(earlier.change_id.clone(), earlier);
+        states.insert(rebased.change_id.clone(), rebased);
+
+        let evidence = collect(&root, true, &states, &[], now);
+        let row = evidence
+            .changes
+            .iter()
+            .find(|c| c.change_id == "chg-rebased")
+            .expect("stale 10d change is reported");
+        assert_eq!(row.base_drift_commits, Some(0));
+        assert!(
+            row.supersession_candidates.is_empty(),
+            "ancestor integrated commit must not be listed as superseder: {:?}",
+            row.supersession_candidates
+        );
+    }
+
+    #[test]
+    fn dirty_worktree_and_zero_day_overlap_only_suppress_abandoned_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = init_repo(&tmp);
+        let b0 = gitio::rev_parse(&root, "HEAD").unwrap();
+
+        // Open branch from b0 touching shared.rs.
+        let wt = tmp.path().join("wt-open");
+        gitio::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "arc/open",
+                wt.to_str().unwrap(),
+                &b0,
+            ],
+        )
+        .unwrap();
+        std::fs::write(wt.join("shared.rs"), "open change\n").unwrap();
+        gitio::git(&wt, &["add", "shared.rs"]).unwrap();
+        gitio::git(&wt, &["commit", "-m", "open work"]).unwrap();
+
+        // Later integrated change advances master touching shared.rs.
+        std::fs::write(root.join("shared.rs"), "winner change\n").unwrap();
+        gitio::git(&root, &["add", "shared.rs"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "winner work"]).unwrap();
+        let winner_head = gitio::rev_parse(&root, "HEAD").unwrap();
+
+        let now = Utc::now();
+        let opened = now - chrono::Duration::minutes(30);
+        let winner = integrated_state(
+            "chg-winner",
+            "arc/winner",
+            "master",
+            &b0,
+            &winner_head,
+            opened,
+            now,
+        );
+        let open_fresh = open_state("chg-open", "arc/open", "master", &b0, Some(&wt), opened);
+
+        let mut states = BTreeMap::new();
+        states.insert(winner.change_id.clone(), winner);
+        states.insert(open_fresh.change_id.clone(), open_fresh);
+
+        // 0-day-old change with path-overlap-only evidence suppresses --abandoned --cleanup.
+        let fresh_ev = collect(&root, true, &states, &[], now);
+        let fresh_row = fresh_ev
+            .changes
+            .iter()
+            .find(|c| c.change_id == "chg-open")
+            .unwrap();
+        assert_eq!(fresh_row.supersession_candidates.len(), 1);
+        assert!(
+            !fresh_row
+                .suggested_commands
+                .iter()
+                .any(|cmd| cmd.contains("--abandoned --cleanup")),
+            "0-day path-overlap-only must not suggest --abandoned --cleanup: {:?}",
+            fresh_row.suggested_commands
+        );
+
+        // Even when aged past 0 days, a dirty worktree still suppresses --abandoned --cleanup.
+        std::fs::write(wt.join("wip.txt"), "uncommitted\n").unwrap();
+        let aged_open = open_state(
+            "chg-open",
+            "arc/open",
+            "master",
+            &b0,
+            Some(&wt),
+            now - chrono::Duration::days(10),
+        );
+        states.insert(aged_open.change_id.clone(), aged_open);
+        let dirty_ev = collect(&root, true, &states, &[], now);
+        let dirty_row = dirty_ev
+            .changes
+            .iter()
+            .find(|c| c.change_id == "chg-open")
+            .unwrap();
+        assert!(
+            !dirty_row
+                .suggested_commands
+                .iter()
+                .any(|cmd| cmd.contains("--abandoned --cleanup")),
+            "dirty worktree must suppress --abandoned --cleanup: {:?}",
+            dirty_row.suggested_commands
+        );
+    }
+
+    #[test]
+    fn cherry_pick_absorption_detected_on_non_default_target_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = init_repo(&tmp);
+        gitio::git(&root, &["branch", "release"]).unwrap();
+        let b0 = gitio::rev_parse(&root, "release").unwrap();
+
+        let wt = tmp.path().join("wt-cherry");
+        gitio::git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "arc/cherry",
+                wt.to_str().unwrap(),
+                "release",
+            ],
+        )
+        .unwrap();
+        std::fs::write(wt.join("feature.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        gitio::git(&wt, &["add", "feature.rs"]).unwrap();
+        gitio::git(&wt, &["commit", "-m", "add feature"]).unwrap();
+        let cherry_commit = gitio::rev_parse(&wt, "HEAD").unwrap();
+
+        // Advance non-default target branch `release` with an unrelated commit
+        // and then a cherry-pick of the change commit so the SHAs differ.
+        gitio::git(&root, &["checkout", "release"]).unwrap();
+        std::fs::write(root.join("release-note.txt"), "v1\n").unwrap();
+        gitio::git(&root, &["add", "release-note.txt"]).unwrap();
+        gitio::git(&root, &["commit", "-m", "release prep"]).unwrap();
+        gitio::git(&root, &["cherry-pick", &cherry_commit]).unwrap();
+        gitio::git(&root, &["checkout", "master"]).unwrap();
+
+        let now = Utc::now();
+        let open = open_state(
+            "chg-cherry",
+            "arc/cherry",
+            "release",
+            &b0,
+            Some(&wt),
+            now - chrono::Duration::days(1),
+        );
+        let mut states = BTreeMap::new();
+        states.insert(open.change_id.clone(), open);
+
+        let evidence = collect(&root, true, &states, &[], now);
+        let row = evidence
+            .changes
+            .iter()
+            .find(|c| c.change_id == "chg-cherry")
+            .unwrap();
+        assert_eq!(row.cherry_absorbed_commits, Some(1));
+        assert_eq!(row.cherry_unique_commits, Some(0));
+        assert!(row
+            .suggested_commands
+            .iter()
+            .any(|cmd| cmd == "arc close chg-cherry --abandoned --cleanup"));
+    }
 }

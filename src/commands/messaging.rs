@@ -2143,7 +2143,11 @@ pub fn catchup(
         let surface_handle = scope.spawn(|| {
             let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
             let unowned = has_git
-                .then(|| crate::context::unowned_surface_with(ctx, &states, &forks).ok())
+                .then(|| {
+                    let probe_limit = (!all && !json).then_some(unowned_limit);
+                    crate::context::unowned_surface_with_limit(ctx, &states, &forks, probe_limit)
+                        .ok()
+                })
                 .flatten();
             let worktrees = has_git.then(|| {
                 crate::worktree_usage::measure(

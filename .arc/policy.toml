@@ -367,6 +367,7 @@ acknowledged_safe = [
   "src/commands/workspace.rs",
   "src/commands/workspace/gates.rs",
   "src/commands/workspace/reconcile.rs",
+  "src/commands/workspace/report.rs",
   "src/commands/workspace/watch.rs",
   "src/feed.rs",
   # Gate reports, cost diagnosis and recorded check timings describe runs and

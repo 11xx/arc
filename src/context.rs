@@ -1223,12 +1223,22 @@ fn integration_branches(states: &BTreeMap<String, ChangeState>) -> BTreeSet<Stri
         .collect()
 }
 
-pub(crate) fn unowned_surface_with(
+pub(crate) fn unowned_surface_with_limit(
     ctx: &Ctx,
     states: &BTreeMap<String, ChangeState>,
     forks: &[crate::commands::fork::ForkEntry],
+    probe_limit: Option<usize>,
 ) -> Result<crate::inbox::Unowned> {
-    let Ok(Some(target)) = gitio::primary_worktree_branch(&ctx.cwd) else {
+    unowned_surface_in(&ctx.cwd, states, forks, probe_limit)
+}
+
+fn unowned_surface_in(
+    cwd: &Path,
+    states: &BTreeMap<String, ChangeState>,
+    forks: &[crate::commands::fork::ForkEntry],
+    probe_limit: Option<usize>,
+) -> Result<crate::inbox::Unowned> {
+    let Ok(Some(target)) = gitio::primary_worktree_branch(cwd) else {
         return Ok(crate::inbox::Unowned::default());
     };
 
@@ -1248,12 +1258,12 @@ pub(crate) fn unowned_surface_with(
     }
     owned_branches.insert(target.clone());
     owned_branches.extend(integration_branches(states));
-    owned_branches.extend(gitio::default_branch_with_states(&ctx.cwd, states));
+    owned_branches.extend(gitio::default_branch_with_states(cwd, states));
 
     let now = chrono::Utc::now();
     let mut unowned = crate::inbox::Unowned::default();
-    let inventory = gitio::worktree_inventory(&ctx.cwd);
-    for tip in gitio::branch_tips_with_divergences(&ctx.cwd, &target).unwrap_or_default() {
+    let inventory = gitio::worktree_inventory(cwd);
+    for tip in gitio::branch_tips_with_divergences(cwd, &target).unwrap_or_default() {
         if owned_branches.contains(&tip.name) {
             continue;
         }
@@ -1272,10 +1282,10 @@ pub(crate) fn unowned_surface_with(
         // target's ancestor, so one count answers both.
         let counted = tip
             .divergence
-            .or_else(|| gitio::divergence(&ctx.cwd, &target, &tip.name).ok());
+            .or_else(|| gitio::divergence(cwd, &target, &tip.name).ok());
         let merged = match counted {
             Some((_, ahead)) => ahead == 0,
-            None => gitio::is_ancestor(&ctx.cwd, &tip.name, &target).unwrap_or(false),
+            None => gitio::is_ancestor(cwd, &tip.name, &target).unwrap_or(false),
         };
         let (behind, ahead) = counted
             .map(|(behind, ahead)| (Some(behind), Some(ahead)))
@@ -1306,24 +1316,41 @@ pub(crate) fn unowned_surface_with(
         }
     }
 
-    let primary = gitio::primary_worktree(&ctx.cwd).ok();
-    for entry in inventory.unwrap_or_default() {
-        if entry.prunable || primary.as_deref() == Some(entry.path.as_path()) {
-            continue;
-        }
-        if owned_worktrees.contains(&canonical_or_owned(&entry.path)) {
-            continue;
-        }
-        let (dirty_files, untracked_files) = match gitio::worktree_dirt(&entry.path) {
-            Ok((dirty, untracked)) => (Some(dirty), Some(untracked)),
-            Err(_) => (None, None),
-        };
+    let primary = gitio::primary_worktree(cwd).ok();
+    let mut candidates: Vec<(String, gitio::WorktreeEntry)> = inventory
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            !entry.prunable
+                && primary.as_deref() != Some(entry.path.as_path())
+                && !owned_worktrees.contains(&canonical_or_owned(&entry.path))
+        })
+        .map(|entry| (entry.path.display().to_string(), entry))
+        .collect();
+    // Sort by path before probing dirtiness so prefix limits probe the exact
+    // worktrees shown in bounded text output.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let probe_count = match probe_limit {
+        Some(limit) => limit.min(candidates.len()),
+        None => candidates.len(),
+    };
+    let dirt_results = probe_worktree_dirt(&candidates[..probe_count]);
+
+    for (index, (path, entry)) in candidates.into_iter().enumerate() {
+        let (dirty_files, untracked_files) = dirt_results
+            .get(index)
+            .copied()
+            .flatten()
+            .map_or((None, None), |(dirty, untracked)| {
+                (Some(dirty), Some(untracked))
+            });
         let action = match &entry.branch {
             Some(branch) => format!("arc begin <slug> --adopt {branch}"),
-            None => format!("git worktree remove {}", entry.path.display()),
+            None => format!("git worktree remove {path}"),
         };
         unowned.worktrees.push(crate::inbox::UnownedWorktree {
-            path: entry.path.display().to_string(),
+            path,
             branch: entry.branch,
             dirty_files,
             untracked_files,
@@ -1332,8 +1359,38 @@ pub(crate) fn unowned_surface_with(
     }
     unowned.branches.sort_by(|a, b| a.name.cmp(&b.name));
     unowned.merged_branches.sort_by(|a, b| a.name.cmp(&b.name));
-    unowned.worktrees.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(unowned)
+}
+
+fn probe_worktree_dirt(
+    candidates: &[(String, gitio::WorktreeEntry)],
+) -> Vec<Option<(usize, usize)>> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    if candidates.len() == 1 {
+        return vec![gitio::worktree_dirt(&candidates[0].1.path).ok()];
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(vec![None; candidates.len()]);
+    let workers = 4.min(candidates.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((_, entry)) = candidates.get(idx) else {
+                    break;
+                };
+                let probed = gitio::worktree_dirt(&entry.path).ok();
+                results
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = probed;
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Debug, Serialize)]
@@ -1569,5 +1626,54 @@ mod tests {
         assert_eq!(build_comparison("a", "a", true), None);
         assert_eq!(build_comparison("unknown", "b", false), None);
         assert_eq!(build_comparison("a", "unknown", false), None);
+    }
+
+    #[test]
+    fn unowned_surface_sorts_before_probing_and_honors_probe_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            vec!["init", "-b", "master"],
+            vec!["config", "user.name", "Tester"],
+            vec!["config", "user.email", "tester@example.invalid"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            gitio::git(&root, &args).unwrap();
+        }
+        std::fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        gitio::git(&root, &["add", "."]).unwrap();
+        gitio::git(&root, &["commit", "-m", "initial"]).unwrap();
+
+        // Create worktrees in reverse lexical order so sorting before probing is exercised.
+        for name in ["wt-c", "wt-a", "wt-b"] {
+            let wt = tmp.path().join(name);
+            gitio::git(
+                &root,
+                &["worktree", "add", "-b", name, wt.to_str().unwrap()],
+            )
+            .unwrap();
+            std::fs::write(wt.join("tracked.txt"), format!("{name} dirty\n")).unwrap();
+            std::fs::write(wt.join("untracked.txt"), "extra\n").unwrap();
+        }
+
+        let limited = unowned_surface_in(&root, &BTreeMap::new(), &[], Some(1)).unwrap();
+        assert_eq!(limited.worktrees.len(), 3);
+        assert!(limited.worktrees[0].path.ends_with("wt-a"));
+        assert!(limited.worktrees[1].path.ends_with("wt-b"));
+        assert!(limited.worktrees[2].path.ends_with("wt-c"));
+        assert_eq!(limited.worktrees[0].dirty_files, Some(1));
+        assert_eq!(limited.worktrees[0].untracked_files, Some(1));
+        assert_eq!(limited.worktrees[1].dirty_files, None);
+        assert_eq!(limited.worktrees[1].untracked_files, None);
+        assert_eq!(limited.worktrees[2].dirty_files, None);
+        assert_eq!(limited.worktrees[2].untracked_files, None);
+
+        let full = unowned_surface_in(&root, &BTreeMap::new(), &[], None).unwrap();
+        assert_eq!(full.worktrees.len(), 3);
+        for row in &full.worktrees {
+            assert_eq!(row.dirty_files, Some(1), "row: {row:?}");
+            assert_eq!(row.untracked_files, Some(1), "row: {row:?}");
+        }
     }
 }

@@ -192,7 +192,13 @@ impl<'a> Watch<'a> {
     fn read_registry(&mut self) -> Result<()> {
         let cfg = crate::config::load()?;
         self.registered = crate::registry::projects(&cfg)?;
-        self.pending_git.clear();
+        for marker in self.pending_git.drain(..) {
+            if marker.exists() {
+                if let Some(anchor) = marker.parent() {
+                    self.health.remove(anchor);
+                }
+            }
+        }
         self.ledgers.clear();
         self.journals.clear();
         for project in &self.registered {
@@ -240,10 +246,12 @@ impl<'a> Watch<'a> {
                 let path = Path::new(path);
                 if path.ends_with("config.json")
                     && self.pending_git.iter().any(|marker| marker.exists())
-                    && self.read_registry().is_err()
                 {
-                    self.dirty.everything = true;
-                    return;
+                    self.dirty.report = true;
+                    if self.read_registry().is_err() {
+                        self.dirty.everything = true;
+                        return;
+                    }
                 }
                 // A ledger no registered project reads is not in the report.
                 let Some(root) = self.ledger_of(path) else {
@@ -562,11 +570,22 @@ impl Requests {
     /// The whole lines that arrived, or `None` at the end of input.
     fn read(&mut self) -> Option<Vec<Vec<u8>>> {
         let mut buffer = [0u8; 4096];
-        // SAFETY: the buffer is valid for its length, and the descriptor is
-        // the process's standard input, which poll reported readable.
-        let count =
-            unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
-        let count = usize::try_from(count).ok().filter(|count| *count > 0)?;
+        let count = loop {
+            // SAFETY: the buffer is valid for its length, and the descriptor is
+            // the process's standard input, which poll reported readable.
+            let read =
+                unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            break read as usize;
+        };
+        if count == 0 {
+            return None;
+        }
         self.carry.extend_from_slice(&buffer[..count]);
         let end = self.carry.iter().rposition(|byte| *byte == b'\n');
         let Some(end) = end else {

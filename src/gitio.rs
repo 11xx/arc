@@ -2317,6 +2317,52 @@ pub fn blob_oid(cwd: &Path, rev: &str, path: &str) -> Option<String> {
     git(cwd, &["rev-parse", "--verify", &object]).ok()
 }
 
+fn ls_tree_entry(cwd: &Path, rev: &str, path: &str) -> Result<Option<(u32, String)>> {
+    let normalized = path.trim_end_matches('/');
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let mut command = git_command_for(cwd);
+    command
+        .args(["ls-tree", "-z", "--full-tree", rev, "--", normalized])
+        .current_dir(cwd);
+    let out = command_output(&mut command)
+        .with_context(|| format!("failed to run git ls-tree in {}", cwd.display()))?;
+    if !out.status.success() {
+        bail!(
+            "git ls-tree {} -- {} failed: {}",
+            rev,
+            normalized,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    for record in out.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(record)
+            .with_context(|| format!("non-UTF8 git ls-tree output for {normalized:?}"))?;
+        let Some((meta, entry_path)) = text.split_once('\t') else {
+            continue;
+        };
+        if entry_path != normalized {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let Some(mode_str) = parts.next() else {
+            continue;
+        };
+        let _kind = parts.next();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        let mode = u32::from_str_radix(mode_str, 8)
+            .with_context(|| format!("invalid Git mode {mode_str:?} for {normalized:?}"))?;
+        return Ok(Some((mode, oid.to_string())));
+    }
+    Ok(None)
+}
+
 /// Read a regular file blob and its Git file mode (`0o100644` or `0o100755`)
 /// from `rev` at `path`. Returns `Ok(None)` when `path` is absent at `rev`,
 /// and an error when `path` is not a regular file (e.g. a directory, symlink,
@@ -2330,26 +2376,22 @@ pub fn regular_blob_bytes(cwd: &Path, rev: &str, path: &str) -> Result<Option<(u
             None => rev_parse(cwd, rev)?,
         }
     };
-    match lookup_tree_entry(cwd, &resolved, path) {
-        TreeEntry::Absent => Ok(None),
-        TreeEntry::Present { mode, oid } => {
-            if mode != 0o100644 && mode != 0o100755 {
-                anyhow::bail!(
-                    "path {path:?} at {} has non-regular Git mode {mode:o}; only regular files can be overlaid",
-                    &resolved[..resolved.len().min(8)]
-                );
-            }
-            let bytes = blob_bytes(cwd, &oid)?;
-            Ok(Some((mode, bytes)))
-        }
-        TreeEntry::Unavailable => match blob_oid(cwd, &resolved, path) {
-            None => Ok(None),
-            Some(oid) => {
-                let bytes = blob_bytes(cwd, &oid)?;
-                Ok(Some((0o100644, bytes)))
-            }
+    let (mode, oid) = match lookup_tree_entry(cwd, &resolved, path) {
+        TreeEntry::Absent => return Ok(None),
+        TreeEntry::Present { mode, oid } => (mode, oid),
+        TreeEntry::Unavailable => match ls_tree_entry(cwd, &resolved, path)? {
+            None => return Ok(None),
+            Some(entry) => entry,
         },
+    };
+    if mode != 0o100644 && mode != 0o100755 {
+        anyhow::bail!(
+            "path {path:?} at {} has non-regular Git mode {mode:o}; only regular files can be overlaid",
+            &resolved[..resolved.len().min(8)]
+        );
     }
+    let bytes = blob_bytes(cwd, &oid)?;
+    Ok(Some((mode, bytes)))
 }
 
 /// The tree a commit points at, for comparing what was committed with what was
@@ -3348,16 +3390,40 @@ fn glob_capture<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
 }
 
 /// Modified tracked files and untracked files in a worktree, by count.
-/// `ls-files` reads the index's stat data and lists untracked paths; it does
-/// not hash file contents, so a worktree holding a large dirty file costs
-/// nothing to describe.
+/// Uses a single `git status --porcelain=v1` invocation (`-uall`, or
+/// `--untracked-files=no` for tracked-only worktrees) to count tracked changes
+/// and untracked files in one pass.
 pub fn worktree_dirt(cwd: &Path) -> Result<(usize, usize)> {
-    let modified = git(cwd, &["ls-files", "--modified", "--exclude-standard"])?;
-    if tracked_only_worktree(cwd) {
-        return Ok((modified.lines().count(), 0));
+    let args: &[&str] = if tracked_only_worktree(cwd) {
+        &["status", "--porcelain=v1", "--untracked-files=no"]
+    } else {
+        &["status", "--porcelain=v1", "-uall"]
+    };
+    let mut command = git_command_for(cwd);
+    command.args(args).current_dir(cwd);
+    let out = command_output(&mut command)
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    let untracked = git(cwd, &["ls-files", "--others", "--exclude-standard"])?;
-    Ok((modified.lines().count(), untracked.lines().count()))
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut dirty = 0usize;
+    let mut untracked = 0usize;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("?? ") {
+            untracked += 1;
+        } else if !line.starts_with("!! ") {
+            dirty += 1;
+        }
+    }
+    Ok((dirty, untracked))
 }
 
 /// One entry from `git worktree list --porcelain`. A detached worktree has no
@@ -7231,5 +7297,52 @@ mod tests {
                 .success(),
             "untracked sentinel in linked worktree must not enter ODB"
         );
+    }
+
+    #[test]
+    fn regular_blob_bytes_and_ls_tree_preserve_modes_and_refuse_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fixture(&tmp, &[]);
+
+        let script = root.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("one.txt", root.join("link.txt")).unwrap();
+        git(&root, &["add", "run.sh", "link.txt"]).unwrap();
+        git(&root, &["commit", "-m", "add executable and symlink"]).unwrap();
+        let head = rev_parse(&root, "HEAD").unwrap();
+
+        let (plain_mode, plain_bytes) = regular_blob_bytes(&root, &head, "one.txt")
+            .unwrap()
+            .expect("plain file present");
+        assert_eq!(plain_mode, 0o100644);
+        assert_eq!(plain_bytes, b"one\n");
+
+        let (exec_mode, exec_bytes) = regular_blob_bytes(&root, &head, "run.sh")
+            .unwrap()
+            .expect("executable file present");
+        assert_eq!(exec_mode, 0o100755);
+        assert_eq!(exec_bytes, b"#!/bin/sh\necho hi\n");
+
+        let (ls_exec_mode, _) = ls_tree_entry(&root, &head, "run.sh")
+            .unwrap()
+            .expect("ls-tree finds executable");
+        assert_eq!(ls_exec_mode, 0o100755);
+
+        let (ls_link_mode, _) = ls_tree_entry(&root, &head, "link.txt")
+            .unwrap()
+            .expect("ls-tree finds symlink");
+        assert_eq!(ls_link_mode, 0o120000);
+
+        let err = regular_blob_bytes(&root, &head, "link.txt").unwrap_err();
+        assert!(
+            err.to_string().contains("120000"),
+            "symlink must be refused with its mode: {err:#}"
+        );
+        assert!(regular_blob_bytes(&root, &head, "absent.txt")
+            .unwrap()
+            .is_none());
     }
 }

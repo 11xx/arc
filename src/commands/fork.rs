@@ -127,15 +127,20 @@ pub fn begin(ctx: &Ctx, slug: &str, base_branch: Option<&str>) -> Result<i32> {
     let cwd = &ctx.cwd;
     let base = match base_branch {
         Some(branch) => branch.to_string(),
-        None => crate::gitio::current_branch(cwd)?
-            .filter(|branch| !is_fork_branch(branch))
-            .or_else(|| crate::gitio::default_branch(cwd))
-            .context(
-                "no integration branch is discoverable here; name the base with \
-                 `arc fork begin <slug> --from <branch>`",
-            )?,
+        None => {
+            let current = match crate::gitio::current_branch(cwd)? {
+                Some(branch) if fork_slug_for_branch(cwd, &branch)?.is_none() => Some(branch),
+                _ => None,
+            };
+            current
+                .or_else(|| crate::gitio::default_branch(cwd))
+                .context(
+                    "no integration branch is discoverable here; name the base with \
+                     `arc fork begin <slug> --from <branch>`",
+                )?
+        }
     };
-    if is_fork_branch(&base) {
+    if fork_slug_for_branch(cwd, &base)?.is_some() {
         bail!("base branch {base:?} is itself a fork; fork from an integrated branch");
     }
     let branch = fork_branch(slug);
@@ -192,7 +197,7 @@ pub fn begin(ctx: &Ctx, slug: &str, base_branch: Option<&str>) -> Result<i32> {
 
     // The marker is a journal artifact, not a ledger event: a fork is intent,
     // not gated work, and the ledger records only what the gates decided.
-    journal_marker(
+    if let Err(error) = journal_marker(
         ctx,
         slug,
         &format!("fork {slug}"),
@@ -201,7 +206,32 @@ pub fn begin(ctx: &Ctx, slug: &str, base_branch: Option<&str>) -> Result<i32> {
              {FORK_CONTRACT}\n",
             worktree.display(),
         ),
-    )?;
+    ) {
+        let mut rollback_notes = Vec::new();
+        if crate::gitio::worktree_admin_matches(cwd, &worktree, &admin) {
+            if let Err(cleanup) = crate::gitio::remove_worktree(cwd, &worktree, true) {
+                rollback_notes.push(format!(
+                    "failed to remove worktree {}: {cleanup:#}",
+                    worktree.display()
+                ));
+            }
+            if let Err(cleanup) = crate::gitio::git(cwd, &["branch", "-D", "--", &branch]) {
+                rollback_notes.push(format!("failed to delete branch {branch}: {cleanup:#}"));
+            }
+        } else {
+            rollback_notes.push(format!(
+                "retained worktree {} and branch {branch} because administrative identity changed",
+                worktree.display()
+            ));
+        }
+        if rollback_notes.is_empty() {
+            return Err(error);
+        }
+        return Err(error.context(format!(
+            "fork marker rollback incomplete: {}",
+            rollback_notes.join("; ")
+        )));
+    }
     println!("fork: {slug}");
     println!("branch: {branch}");
     println!("base: {base}");
@@ -245,7 +275,15 @@ pub fn adopt(ctx: &Ctx, slug: &str, branch: Option<&str>, intent: Option<&str>) 
     // is not there.
     let worktree = crate::gitio::worktree_for_branch(&ctx.cwd, &branch)?;
     if let Some(existing) = identity::by_branch(&ctx.cwd, slug)? {
-        if existing.marker().is_some() {
+        if let Some(marker) = existing.marker() {
+            let dir = crate::journal::resolve_dir(&ctx.cwd)?;
+            let events = crate::journal::read_events(&dir)?;
+            if crate::journal::is_consumed(&events, marker.filename()) {
+                bail!(
+                    "fork {slug} was already retired (marker {}); pick another slug to re-adopt branch {branch:?}",
+                    marker.filename()
+                );
+            }
             match existing.worktree() {
                 Some(path) => println!("already journaled: {slug} at {}", path.display()),
                 None => println!("already journaled: {slug} (no worktree)"),

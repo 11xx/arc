@@ -97,6 +97,7 @@ pub(crate) struct OwnedGroup {
     control: Option<std::fs::File>,
     reported: Option<ExitStatus>,
     report_bytes: Vec<u8>,
+    report_eof: bool,
     pub(crate) observation: crate::verification_timing::CommandReport,
     confinement: Option<crate::confinement::Receipt>,
     exclusive_finish: Option<crate::exclusive::FinishHandle>,
@@ -125,6 +126,7 @@ impl OwnedGroup {
             control: None,
             reported: None,
             report_bytes: Vec::new(),
+            report_eof: false,
             observation: Default::default(),
             confinement: None,
             exclusive_finish: None,
@@ -147,6 +149,7 @@ impl OwnedGroup {
             control: None,
             reported: None,
             report_bytes: Vec::new(),
+            report_eof: false,
             observation: Default::default(),
             confinement: None,
             exclusive_finish: None,
@@ -197,6 +200,7 @@ impl OwnedGroup {
             }
         }
         self.report = Some(std::fs::File::from(pipe));
+        self.report_eof = false;
         Ok(())
     }
 
@@ -217,7 +221,10 @@ impl OwnedGroup {
             let mut bytes = [0_u8; 1024];
             loop {
                 match report.read(&mut bytes) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        self.report_eof = true;
+                        break;
+                    }
                     Ok(read) => self.report_bytes.extend_from_slice(&bytes[..read]),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -291,24 +298,29 @@ impl OwnedGroup {
         if let Some(status) = self.status {
             return Ok(status);
         }
-        if self.report.is_some() {
-            self.leader_exited()?;
-        }
+        // Drain any already-buffered report without returning early before the
+        // process group is stopped and reaped.
+        let initial_report = if self.report.is_some() {
+            self.leader_exited().map(|_| ())
+        } else {
+            Ok(())
+        };
         if let Some(mut control) = self.control.take() {
             use std::os::fd::AsRawFd;
             use std::os::unix::process::ExitStatusExt;
             let _ = write_input(&mut control, b"x");
             drop(control);
             let stopped: std::io::Result<()> = (|| {
-                while !self.observation.stopped {
-                    let pipe = self
-                        .report
-                        .as_ref()
-                        .expect("controlled holder reports its exit");
+                while !self.observation.stopped && !self.report_eof {
+                    let Some(pipe) = self.report.as_ref() else {
+                        break;
+                    };
                     crate::exclusive::wait_readable(pipe.as_raw_fd(), None)?;
                     self.leader_exited()?;
-                    if self.leader_finished()? {
-                        self.leader_exited()?;
+                    if self.report_eof || self.leader_finished()? {
+                        if !self.report_eof {
+                            let _ = self.leader_exited();
+                        }
                         break;
                     }
                 }
@@ -340,17 +352,21 @@ impl OwnedGroup {
                     }
                 });
             }
+            initial_report?;
             stopped?;
             return Ok(status);
         }
-        kill_process_group(self.child.id())?;
-        let status = self.child.wait()?;
+        let kill_res = kill_process_group(self.child.id());
+        let wait_res = self.child.wait();
         if let Some(handle) = self.exclusive_finish.take() {
             handle.finish();
         }
+        let status = wait_res?;
         let status = self.reported.unwrap_or(status);
         self.status = Some(status);
         self.report_confinement(status);
+        kill_res?;
+        initial_report?;
         Ok(status)
     }
 }

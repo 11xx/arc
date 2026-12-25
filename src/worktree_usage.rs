@@ -277,6 +277,8 @@ pub fn measure(
             })
             .collect::<Vec<_>>()
     };
+    let mut valid_changes: Vec<(PathBuf, String, Vec<WorktreeOwner>)> = Vec::new();
+    let mut paths_to_measure: Vec<PathBuf> = Vec::new();
     for (resolved, owners) in grouped {
         seen.insert(resolved.clone());
         let path = resolved.display().to_string();
@@ -306,14 +308,34 @@ pub fn measure(
             total_known = false;
             continue;
         };
-        let bytes = du_bytes(cwd, &resolved);
+        let mut owners = owner_rows(&owners, current.as_deref(), &path);
+        owners.sort_by(|a, b| a.change_id.cmp(&b.change_id));
+        paths_to_measure.push(resolved.clone());
+        valid_changes.push((resolved, path, owners));
+    }
+
+    // A fork checkout arrives already resolved against Git's inventory, so it
+    // is measured rather than re-validated: the resolver reports a worktree
+    // only while Git still calls the path live.
+    let mut valid_forks: Vec<(String, PathBuf)> = Vec::new();
+    for fork in forks {
+        let resolved = resolve_path(cwd, &fork.path);
+        if !seen.insert(resolved.clone()) {
+            continue;
+        }
+        paths_to_measure.push(resolved.clone());
+        valid_forks.push((fork.slug.clone(), resolved));
+    }
+
+    let measured_sizes = measure_paths_parallel(cwd, &paths_to_measure);
+
+    for (resolved, path, owners) in valid_changes {
+        let bytes = measured_sizes.get(&resolved).copied().flatten();
         if let Some(size) = bytes {
             total += size;
         } else {
             total_known = false;
         }
-        let mut owners = owner_rows(&owners, current.as_deref(), &path);
-        owners.sort_by(|a, b| a.change_id.cmp(&b.change_id));
         changes.push(WorktreeUsage {
             owners,
             path,
@@ -322,25 +344,18 @@ pub fn measure(
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // A fork checkout arrives already resolved against Git's inventory, so it
-    // is measured rather than re-validated: the resolver reports a worktree
-    // only while Git still calls the path live.
     let mut fork_usage = Vec::new();
     let mut fork_total = 0u64;
     let mut fork_total_known = true;
-    for fork in forks {
-        let resolved = resolve_path(cwd, &fork.path);
-        if !seen.insert(resolved.clone()) {
-            continue;
-        }
-        let bytes = du_bytes(cwd, &resolved);
+    for (slug, resolved) in valid_forks {
+        let bytes = measured_sizes.get(&resolved).copied().flatten();
         if let Some(size) = bytes {
             fork_total += size;
         } else {
             fork_total_known = false;
         }
         fork_usage.push(ForkUsage {
-            slug: fork.slug.clone(),
+            slug,
             path: resolved.display().to_string(),
             bytes,
         });
@@ -544,6 +559,39 @@ fn df_facts(path: &Path) -> (Option<u64>, Option<String>) {
         .map(|blocks| blocks * 1024);
     let mount = (columns.len() > 5).then(|| columns[5..].join(" "));
     (free, mount)
+}
+
+/// Measure `du_bytes` across distinct worktree paths in a bounded 4-thread pool.
+fn measure_paths_parallel(cwd: &Path, paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<u64>> {
+    if paths.is_empty() {
+        return BTreeMap::new();
+    }
+    if paths.len() == 1 {
+        let mut out = BTreeMap::new();
+        out.insert(paths[0].clone(), du_bytes(cwd, &paths[0]));
+        return out;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let measured = std::sync::Mutex::new(BTreeMap::new());
+    let workers = 4.min(paths.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(path) = paths.get(idx) else {
+                    break;
+                };
+                let bytes = du_bytes(cwd, path);
+                measured
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(path.clone(), bytes);
+            });
+        }
+    });
+    measured
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Total size of a directory tree, in bytes, via portable `du -sk`. A failed

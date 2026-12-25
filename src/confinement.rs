@@ -280,29 +280,6 @@ fn apply_with_abi_and_storage(
     }
     let common = crate::gitio::common_dir(&checkout).ok();
     let home = fs::canonicalize(std::env::var_os("HOME").context("HOME is unset")?)?;
-    let mut resolved_writes = Vec::new();
-    for declared in &declaration.writes {
-        let expanded = expand(declared)?;
-        let resolved = resolve_declared(&checkout, &expanded)?;
-        validate_root(
-            &resolved,
-            &checkout,
-            &home,
-            common.as_deref(),
-            &owned,
-            false,
-        )?;
-        if !resolved.exists()
-            && !resolved.starts_with(&checkout)
-            && !owned.iter().any(|root| resolved.starts_with(root))
-        {
-            bail!(
-                "confinement writable root {} does not exist; external roots must exist",
-                resolved.display()
-            );
-        }
-        resolved_writes.push(resolved);
-    }
     let mut owned_canonical = Vec::with_capacity(owned.len());
     for root in owned {
         let resolved = fs::canonicalize(root)?;
@@ -315,6 +292,31 @@ fn apply_with_abi_and_storage(
             bail!("arc-owned storage contains protected checkout, home or Git administration");
         }
         owned_canonical.push(resolved);
+    }
+    let mut resolved_writes = Vec::new();
+    for declared in &declaration.writes {
+        let expanded = expand(declared)?;
+        let resolved = resolve_declared(&checkout, &expanded)?;
+        validate_root(
+            &resolved,
+            &checkout,
+            &home,
+            common.as_deref(),
+            &owned_canonical,
+            false,
+        )?;
+        if !resolved.exists()
+            && !resolved.starts_with(&checkout)
+            && !owned_canonical
+                .iter()
+                .any(|root| resolved.starts_with(root))
+        {
+            bail!(
+                "confinement writable root {} does not exist; external roots must exist",
+                resolved.display()
+            );
+        }
+        resolved_writes.push(resolved);
     }
     let tmp_root = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
     let tmp = match command.get_envs().find(|(key, _)| *key == "TMPDIR") {
@@ -1132,8 +1134,12 @@ struct PathRule {
 
 #[cfg(target_os = "linux")]
 fn ruleset(abi: u32, roots: &[PathBuf]) -> Result<OwnedFd> {
-    // WRITE_FILE, REMOVE_*, MAKE_*, REFER and TRUNCATE. Reads remain unrestricted.
-    let rights: u64 = (1 << 1) | (0x7ff << 4) | if abi >= 5 { 1 << 15 } else { 0 };
+    // WRITE_FILE, REMOVE_*, MAKE_*, REFER and TRUNCATE, plus IOCTL_DEV (ABI 5)
+    // and RESOLVE_UNIX (ABI 9). Reads remain unrestricted.
+    let rights: u64 = (1 << 1)
+        | (0x7ff << 4)
+        | if abi >= 5 { 1 << 15 } else { 0 }
+        | if abi >= 9 { 1 << 16 } else { 0 };
     // SAFETY: the kernel reads the u64-sized v1 ruleset attribute.
     let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &rights, 8, 0) };
     if fd < 0 {
