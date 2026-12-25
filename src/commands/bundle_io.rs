@@ -468,6 +468,9 @@ pub(super) fn import_validated_guarded(
             members.push(member);
         }
         if !dry_run {
+            if let Some(guard) = before_publish {
+                guard()?;
+            }
             for member in &members {
                 let mut imported = import_events(
                     ctx,
@@ -477,7 +480,7 @@ pub(super) fn import_validated_guarded(
                     provenance_only,
                     publisher,
                     received_sha256,
-                    None,
+                    before_publish,
                     None,
                     Some(&delivered_closure),
                 )
@@ -544,6 +547,55 @@ fn related_failure(error: anyhow::Error, admitted: &[String]) -> anyhow::Error {
         }
         .into()
     }
+}
+
+fn validate_work_reference_ancestry(
+    cwd: &Path,
+    validated: &ValidatedBundle,
+    new_event_ids: &[String],
+    rewrites: &crate::rewrite::RewriteMap,
+) -> Result<()> {
+    let new_ids: BTreeSet<&str> = new_event_ids.iter().map(String::as_str).collect();
+    for event in &validated.events {
+        if !new_ids.contains(event.event_id.as_str()) {
+            continue;
+        }
+        let Some(Event {
+            payload: Payload::VerificationRecorded { timing, .. },
+            ..
+        }) = &event.typed
+        else {
+            continue;
+        };
+        let Some([ancestor, descendant]) = timing
+            .work_reference
+            .as_deref()
+            .and_then(|reference| reference.ancestry.as_ref())
+        else {
+            continue;
+        };
+        let resolved_ancestor = rewrites
+            .current(ancestor)
+            .unwrap_or_else(|_| ancestor.clone());
+        let resolved_descendant = rewrites
+            .current(descendant)
+            .unwrap_or_else(|_| descendant.clone());
+        let valid = gitio::is_ancestor(cwd, ancestor, descendant)?
+            || (resolved_ancestor != *ancestor
+                && gitio::is_ancestor(cwd, &resolved_ancestor, descendant)?)
+            || ((resolved_ancestor != *ancestor || resolved_descendant != *descendant)
+                && gitio::is_ancestor(cwd, &resolved_ancestor, &resolved_descendant)?);
+        if !valid {
+            bail!(
+                "invalid imported work-reference ancestry on {}: {} is not an ancestor of {}; \
+                 nothing was imported",
+                event.event_id,
+                ancestor,
+                descendant
+            );
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -849,6 +901,9 @@ fn import_events(
         initial_authorization.as_ref(),
     )?;
     validated.validate_replay(&rewrites)?;
+    if !provenance_only {
+        validate_work_reference_ancestry(&ctx.cwd, validated, &preflight.new_events, &rewrites)?;
+    }
     if let Some(store) = &local_store {
         if let Some(contest) = claim_contest_for_import(
             store,
@@ -1069,6 +1124,9 @@ fn import_events(
         authorization.as_ref(),
     )?;
     validated.validate_replay(&rewrites)?;
+    if !provenance_only {
+        validate_work_reference_ancestry(&ctx.cwd, validated, &plan.new_events, &rewrites)?;
+    }
     if let Some(contest) =
         claim_contest_for_import(&store, validated, &plan.new_events, &incoming, &rewrites)?
     {
@@ -1108,10 +1166,7 @@ fn import_events(
             || imported_state.latest_patchset().is_some_and(|p| {
                 crate::gates::inspect_at(&ctx.cwd, &p.head).is_ok_and(|g| g.has_budgets())
             });
-        if budgeted {
-            store.adopt_budgets()?;
-        }
-        store.publish_import(&batch)?;
+        store.publish_import_with_budget_adoption(&batch, budgeted)?;
     }
     if rewrites > 0 {
         println!("repository events: {rewrites} imported");

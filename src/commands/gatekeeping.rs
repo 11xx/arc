@@ -538,6 +538,8 @@ fn verify_with_landing_and_role(
                 "--waive-dirty must say why dirty evidence should count; an empty reason waives the gate without recording a reason"
             );
         }
+        let _transition = store.lock_transition(&change_id)?;
+        let locked = store.state(&change_id)?;
         let revision = gitio::fresh_read(|| gitio::head(&run_ctx.cwd))?;
         let mut ev = ctx.event(
             &store,
@@ -547,7 +549,7 @@ fn verify_with_landing_and_role(
                 revision: revision.clone(),
             },
         )?;
-        ensure_append_allowed(&st, &ev.payload)?;
+        ensure_append_allowed(&locked, &ev.payload)?;
         store.append_local_event(&mut ev)?;
         println!(
             "dirty-tree waived at {}: {reason}",
@@ -1388,6 +1390,26 @@ pub(super) struct ScratchWorktree {
     pub(super) hook_interval: Option<(u64, u64)>,
 }
 
+const SCRATCH_WORKTREE_OWNER_FILE: &str = "arc-scratch-owner";
+const SCRATCH_WORKTREE_OWNER_TAG: &str = "arc-scratch-worktree/1";
+
+fn scratch_worktree_owned(repo: &Path, path: &Path) -> bool {
+    let Ok(common) = gitio::common_dir(repo).and_then(|dir| Ok(std::fs::canonicalize(dir)?)) else {
+        return false;
+    };
+    let Ok(admin) = gitio::worktree_admin_dir(path) else {
+        return false;
+    };
+    if !admin.starts_with(common.join("worktrees")) {
+        return false;
+    }
+    std::fs::read_to_string(admin.join(SCRATCH_WORKTREE_OWNER_FILE))
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some(SCRATCH_WORKTREE_OWNER_TAG)
+}
+
 impl ScratchWorktree {
     pub(super) fn create(repo: &Path, path: PathBuf, revision: &str) -> Result<Self> {
         let mut scratch = Self::create_for_probe(repo, path, revision)?;
@@ -1418,10 +1440,31 @@ impl ScratchWorktree {
 
     fn populate(repo: &Path, path: &Path, revision: &str) -> Result<Option<(u64, u64)>> {
         let display = path.display().to_string();
-        // A checkout an interrupted run left behind is stale by construction:
-        // it holds one revision and this run is asking for another.
-        let _ = gitio::git(repo, &["worktree", "remove", "--force", &display]);
-        if path.exists() {
+        let repository = gitio::primary_worktree(repo).unwrap_or_else(|_| repo.to_path_buf());
+        if let Some(prefix) = config::excluded_by_sandbox(&repository, path)? {
+            bail!("{display} lies outside the sandbox at {}", prefix.display());
+        }
+        let resolved = config::resolved(path);
+        let registered = gitio::worktree_inventory(repo)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.path == path || config::resolved(&entry.path) == resolved)
+            })
+            .unwrap_or(false);
+        if std::fs::symlink_metadata(path).is_ok() || registered {
+            // Only remove a stale scratch worktree that carries arc's scratch
+            // ownership marker; never force-remove an unowned path or worktree.
+            if scratch_worktree_owned(repo, path) {
+                let _ = gitio::git(repo, &["worktree", "remove", "--force", &display]);
+            } else {
+                bail!(
+                    "{display} exists and does not carry arc scratch ownership; move or remove \
+                     it and run this again"
+                );
+            }
+        }
+        if std::fs::symlink_metadata(path).is_ok() {
             bail!(
                 "{display} exists and is not a worktree arc can remove; delete it and run this \
                  again"
@@ -1442,6 +1485,22 @@ impl ScratchWorktree {
                 revision,
             ],
         )?;
+        let admin = match gitio::worktree_admin_dir(path) {
+            Ok(admin) => admin,
+            Err(error) => {
+                let _ = gitio::git(repo, &["worktree", "remove", "--force", &display]);
+                return Err(error);
+            }
+        };
+        if let Err(error) = std::fs::write(
+            admin.join(SCRATCH_WORKTREE_OWNER_FILE),
+            SCRATCH_WORKTREE_OWNER_TAG,
+        ) {
+            let _ = gitio::git(repo, &["worktree", "remove", "--force", &display]);
+            return Err(error).with_context(|| {
+                format!("cannot record scratch ownership in {}", admin.display())
+            });
+        }
         match gitio::populate_checkout_timed(path) {
             Ok(hook_interval) => Ok(hook_interval),
             Err(error) => {
@@ -1464,6 +1523,12 @@ impl Drop for ScratchWorktree {
             return;
         }
         let display = self.path.display().to_string();
+        if !scratch_worktree_owned(&self.repo, &self.path) {
+            eprintln!(
+                "warning: skipping removal of scratch worktree {display} without arc scratch ownership"
+            );
+            return;
+        }
         if let Err(error) = gitio::git(&self.repo, &["worktree", "remove", "--force", &display]) {
             eprintln!("warning: could not remove the scratch worktree {display} ({error:#})");
         }
@@ -2163,7 +2228,11 @@ fn verify_against(
     let mut _scratch = None;
     let mut scratch_ctx = None;
     if any_probe || !answered_already {
-        let path = super::lifecycle::worktree_path_for(&ctx.cwd, &format!("{}-against", st.slug))?;
+        let token = ulid::Ulid::new();
+        let path = super::lifecycle::worktree_path_for(
+            &ctx.cwd,
+            &format!("{}-against-{}-{token}", st.slug, std::process::id()),
+        )?;
         let scratch = ScratchWorktree::create(&ctx.cwd, path, &synthesized)?;
         if let Some(collector) = collector.as_deref_mut() {
             if let Some((start, end)) = scratch.hook_interval {
@@ -9703,49 +9772,62 @@ fn integrate_one(
     closed_behavior: ClosedBehavior,
     options: SingleOptions,
 ) -> Result<i32> {
-    let started_at = chrono::Utc::now();
-    let SingleOptions {
-        cleanup_checkout,
-        debt,
-        shape,
-        style_flags,
-        dry_run,
-        json,
-        mut expect_basis,
-        no_trailers,
-        stage_recorder,
-    } = options;
-    let mut stage_recorder =
-        stage_recorder.unwrap_or_else(crate::verification_timing::LandingStageRecorder::new);
-    let store = ctx.store()?;
-    let change_id = initial.change_id.clone();
-    if let Some(expected) = &expect_basis {
-        if expected.change_id != change_id {
-            bail!(
-                "the expected basis describes {}, not {change_id}",
-                expected.change_id
-            );
+    let mut debt_receipt: Option<super::audit::DebtReceipt> = None;
+    let result = (|| -> Result<i32> {
+        let started_at = chrono::Utc::now();
+        let SingleOptions {
+            cleanup_checkout,
+            debt,
+            shape,
+            style_flags,
+            dry_run,
+            json,
+            mut expect_basis,
+            no_trailers,
+            stage_recorder,
+        } = options;
+        let mut stage_recorder =
+            stage_recorder.unwrap_or_else(crate::verification_timing::LandingStageRecorder::new);
+        let store = ctx.store()?;
+        let change_id = initial.change_id.clone();
+        if let Some(expected) = &expect_basis {
+            if expected.change_id != change_id {
+                bail!(
+                    "the expected basis describes {}, not {change_id}",
+                    expected.change_id
+                );
+            }
         }
-    }
-    if initial.iterating && debt.is_none() {
-        eprintln!(
-            "change declares it is iterating; clear it with arc iterating {} --off",
-            initial.change_id
-        );
-        return Ok(status::Blocker::Iterating.exit_code());
-    }
-    let target = into.unwrap_or_else(|| initial.target_branch.clone());
-    let selection = IntegrationStyle {
-        shape,
-        cleanup,
-        flags: style_flags,
-    };
-    if dry_run {
-        integration_history(ctx, &initial, &target)?;
-        // A dry run promises to write nothing, so there is no record for the
-        // policy to be about.
-        if json {
-            return integrate_dry_run_json(
+        if initial.iterating && debt.is_none() {
+            eprintln!(
+                "change declares it is iterating; clear it with arc iterating {} --off",
+                initial.change_id
+            );
+            return Ok(status::Blocker::Iterating.exit_code());
+        }
+        let target = into.unwrap_or_else(|| initial.target_branch.clone());
+        let selection = IntegrationStyle {
+            shape,
+            cleanup,
+            flags: style_flags,
+        };
+        if dry_run {
+            integration_history(ctx, &initial, &target)?;
+            // A dry run promises to write nothing, so there is no record for the
+            // policy to be about.
+            if json {
+                return integrate_dry_run_json(
+                    ctx,
+                    &store,
+                    &initial,
+                    &target,
+                    message.as_deref(),
+                    &selection,
+                    debt.as_ref(),
+                    no_trailers,
+                );
+            }
+            return integrate_dry_run(
                 ctx,
                 &store,
                 &initial,
@@ -9756,115 +9838,105 @@ fn integrate_one(
                 no_trailers,
             );
         }
-        return integrate_dry_run(
-            ctx,
-            &store,
-            &initial,
-            &target,
-            message.as_deref(),
-            &selection,
-            debt.as_ref(),
-            no_trailers,
-        );
-    }
-    // The same store the merge's closure event will be appended to, so the
-    // merge and the record are judged by one reading of the policy.
-    ctx.ensure_declared_actor(&store)?;
-    let mut selected = initial.clone();
-    selected.target_branch = target.clone();
-    ctx.ensure_target_declares_actor(&selected)?;
-    // Cross-change order is always target, then graph, then change. This
-    // serializes the target worktree, and holds the must-land-together
-    // frontier still from the readiness reading through the closure, without
-    // allowing an integration/metadata lock cycle.
-    let target_lock = stage_recorder.time_lock(|| store.lock_target(&target))?;
-    let graph = stage_recorder.time_lock(|| store.lock_graph())?;
-    let transition = stage_recorder.time_lock(|| store.lock_transition(&change_id))?;
-    let mut st = store.state(&change_id)?;
-    let recorded_target = st.target_branch.clone();
-    st.target_branch = target.clone();
-    if st.is_closed() && matches!(closed_behavior, ClosedBehavior::SkipTagged) {
-        println!("{}: {}", st.change_id, change_status(&st));
-        return Ok(0);
-    }
-    let Ok(target_head) = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &target)) else {
-        let report = ctx.report_for_integration(&store, &st, &target, shape)?;
-        eprint!("{}", render::blocker_explanation(&st, &report));
-        return Ok(status::check_exit_code(&report));
-    };
-    let policy = crate::policy::load_at(&ctx.cwd, &target_head)?;
-    ensure_destination_actor(ctx, &policy)?;
-    selection.validate(&policy)?;
-    integration_history_with_policy(ctx, &st, &target_head, &policy)?;
-    if shape == integration::Shape::FfOnly && ff_diverged(ctx, &st, &target)? {
-        let code = refuse_divergence(&st, &target, &recorded_target);
-        if let Some(prior) = &expect_basis {
-            if let Ok(report) = ctx.report_for_integration(&store, &st, &target, shape) {
-                let outcome = integration::decide(
-                    integration_facts(ctx, &store, &st, &report, &target, &selection, false),
-                    Some(prior),
-                );
-                if let Some(moved) = integration::describe_moved(&outcome.moved) {
-                    eprintln!("{moved}");
+        // The same store the merge's closure event will be appended to, so the
+        // merge and the record are judged by one reading of the policy.
+        ctx.ensure_declared_actor(&store)?;
+        let mut selected = initial.clone();
+        selected.target_branch = target.clone();
+        ctx.ensure_target_declares_actor(&selected)?;
+        // Cross-change order is always target, then graph, then change. This
+        // serializes the target worktree, and holds the must-land-together
+        // frontier still from the readiness reading through the closure, without
+        // allowing an integration/metadata lock cycle.
+        let target_lock = stage_recorder.time_lock(|| store.lock_target(&target))?;
+        let graph = stage_recorder.time_lock(|| store.lock_graph())?;
+        let transition = stage_recorder.time_lock(|| store.lock_transition(&change_id))?;
+        let mut st = store.state(&change_id)?;
+        let recorded_target = st.target_branch.clone();
+        st.target_branch = target.clone();
+        if st.is_closed() && matches!(closed_behavior, ClosedBehavior::SkipTagged) {
+            println!("{}: {}", st.change_id, change_status(&st));
+            return Ok(0);
+        }
+        let Ok(target_head) = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &target)) else {
+            let report = ctx.report_for_integration(&store, &st, &target, shape)?;
+            eprint!("{}", render::blocker_explanation(&st, &report));
+            return Ok(status::check_exit_code(&report));
+        };
+        let policy = crate::policy::load_at(&ctx.cwd, &target_head)?;
+        ensure_destination_actor(ctx, &policy)?;
+        selection.validate(&policy)?;
+        integration_history_with_policy(ctx, &st, &target_head, &policy)?;
+        if shape == integration::Shape::FfOnly && ff_diverged(ctx, &st, &target)? {
+            let code = refuse_divergence(&st, &target, &recorded_target);
+            if let Some(prior) = &expect_basis {
+                if let Ok(report) = ctx.report_for_integration(&store, &st, &target, shape) {
+                    let outcome = integration::decide(
+                        integration_facts(ctx, &store, &st, &report, &target, &selection, false),
+                        Some(prior),
+                    );
+                    if let Some(moved) = integration::describe_moved(&outcome.moved) {
+                        eprintln!("{moved}");
+                    }
                 }
             }
+            return Ok(code);
         }
-        return Ok(code);
-    }
-    let mut pending_final_round_importance: Option<DebtImportance> = None;
-    if super::fork::fork_slug_for_branch(&ctx.cwd, &st.branch)?.is_none() {
-        if let Some(debt) = debt {
-            let final_round = st
-                .latest_verdict()
-                .is_some_and(|verdict| verdict.verdict == crate::model::Verdict::ChangesRequested)
-                && ctx
+        let mut pending_final_round_importance: Option<DebtImportance> = None;
+        if super::fork::fork_slug_for_branch(&ctx.cwd, &st.branch)?.is_none() {
+            if let Some(debt) = debt {
+                let final_round = st.latest_verdict().is_some_and(|verdict| {
+                    verdict.verdict == crate::model::Verdict::ChangesRequested
+                }) && ctx
                     .report_for_integration(&store, &st, &target, shape)?
                     .reviewed_with_findings
                     .is_some();
-            if final_round {
-                pending_final_round_importance = debt.importance;
-            } else {
-                let receipt = super::audit::declare_debt_locked(
-                    ctx,
-                    &store,
-                    &st,
-                    &debt.reason,
-                    debt.kind,
-                    &debt.read,
-                )?;
-                expect_basis = expect_basis
-                    .map(|prior| prior.after_declaring(receipt.event_written_over(&st)));
-                st = store.state(&change_id)?;
-                if let Some(rank) = debt.importance {
-                    super::audit::record_debt_importance_locked(
+                if final_round {
+                    pending_final_round_importance = debt.importance;
+                } else {
+                    let receipt = super::audit::declare_debt_locked(
                         ctx,
                         &store,
                         &st,
-                        rank,
-                        None,
-                        &receipt.event_id,
+                        &debt.reason,
+                        debt.kind,
+                        &debt.read,
                     )?;
+                    expect_basis = expect_basis
+                        .map(|prior| prior.after_declaring(receipt.event_written_over(&st)));
+                    let debt_event_id = receipt.event_id.clone();
+                    debt_receipt = Some(receipt);
                     st = store.state(&change_id)?;
+                    if let Some(rank) = debt.importance {
+                        super::audit::record_debt_importance_locked(
+                            ctx,
+                            &store,
+                            &st,
+                            rank,
+                            None,
+                            &debt_event_id,
+                        )?;
+                        st = store.state(&change_id)?;
+                    }
+                    st.target_branch = target.clone();
                 }
-                st.target_branch = target.clone();
             }
         }
-    }
-    // Integration is the last command that reads the change's worktree, and
-    // `--cleanup` removes it. Whatever an executor spooled there is filed
-    // before anything can delete the only copy, and before readiness can turn
-    // the integration back: the writes belong in the journal either way.
-    if let Some(worktree) = st.worktree.as_deref() {
-        crate::journal::promote_worktree_spool(ctx, Path::new(worktree));
-    }
-    let eval_start = crate::verification_timing::monotonic_ns();
-    let report = ctx.report_evaluating_integration(&store, &st, &target, shape)?;
-    let eval_end = crate::verification_timing::monotonic_ns();
-    if let Some(claim) = &st.claim {
-        let timing = state::claim_timing_at(claim, chrono::Utc::now());
-        let caller = super::claims::command_identity(ctx).ok();
-        if timing.active && caller.as_ref() != Some(&claim.owner) {
-            eprintln!(
+        // Integration is the last command that reads the change's worktree, and
+        // `--cleanup` removes it. Whatever an executor spooled there is filed
+        // before anything can delete the only copy, and before readiness can turn
+        // the integration back: the writes belong in the journal either way.
+        if let Some(worktree) = st.worktree.as_deref() {
+            crate::journal::promote_worktree_spool(ctx, Path::new(worktree));
+        }
+        let eval_start = crate::verification_timing::monotonic_ns();
+        let report = ctx.report_evaluating_integration(&store, &st, &target, shape)?;
+        let eval_end = crate::verification_timing::monotonic_ns();
+        if let Some(claim) = &st.claim {
+            let timing = state::claim_timing_at(claim, chrono::Utc::now());
+            let caller = super::claims::command_identity(ctx).ok();
+            if timing.active && caller.as_ref() != Some(&claim.owner) {
+                eprintln!(
                 "warning: active foreign claim by {} via {}/{} at stage {}{}; integration remains lead-owned",
                 claim.owner.actor,
                 claim.owner.harness,
@@ -9872,163 +9944,174 @@ fn integrate_one(
                 timing.stage,
                 if timing.stale { " (stale)" } else { "" }
             );
-        }
-    }
-    let auto_trailers = !no_trailers && policy.trailers.auto;
-    advise_role_trailers(&report, auto_trailers && policy.contribution.is_none());
-    let facts = integration_facts(ctx, &store, &st, &report, &target, &selection, true);
-    let outcome = integration::decide(facts, expect_basis.as_ref());
-    let moved = integration::describe_moved(&outcome.moved);
-    let plan = match outcome.decision {
-        Decision::Refused(refusal) => {
-            let code = match refusal {
-                Refusal::Diverged => Ok(refuse_divergence(&st, &target, &recorded_target)),
-                Refusal::NotReady => {
-                    eprint!("{}", render::blocker_explanation(&st, &report));
-                    Ok(status::check_exit_code(&report))
-                }
-                refusal => Err(refusal.into_error()),
-            };
-            if let Some(moved) = &moved {
-                eprintln!("{moved}");
             }
-            return code;
         }
-        Decision::ReadyToSend(send) => {
-            warn_moved(moved.as_deref());
-            return record_ready_to_send(
-                ctx,
-                &store,
-                &st,
-                &target,
-                &send.target_revision,
-                send.contribution,
-                &send.approved.patchset_id,
-                &send.approved.head,
-                send.authorization,
-            );
-        }
-        Decision::Provisional(_) => bail!("authoritative decision produced a provisional plan"),
-        Decision::Merge(plan) => {
-            warn_moved(moved.as_deref());
-            plan
-        }
-    };
-    let integration::MergePlan {
-        old_target,
-        approved,
-        evaluated_tree,
-        shape: actual_shape,
-        authorization,
-        checkout,
-        untouched,
-        ..
-    } = plan;
-    if !stage_recorder.has_verification() {
-        let reused_gates = authorization.gate_evidence.len() as u64;
-        let kind = if reused_gates > 0 {
-            crate::verification_timing::VerificationStageKind::Reused
-        } else {
-            crate::verification_timing::VerificationStageKind::NoneRequired
+        let auto_trailers = !no_trailers && policy.trailers.auto;
+        advise_role_trailers(&report, auto_trailers && policy.contribution.is_none());
+        let facts = integration_facts(ctx, &store, &st, &report, &target, &selection, true);
+        let outcome = integration::decide(facts, expect_basis.as_ref());
+        let moved = integration::describe_moved(&outcome.moved);
+        let plan = match outcome.decision {
+            Decision::Refused(refusal) => {
+                let code = match refusal {
+                    Refusal::Diverged => Ok(refuse_divergence(&st, &target, &recorded_target)),
+                    Refusal::NotReady => {
+                        eprint!("{}", render::blocker_explanation(&st, &report));
+                        Ok(status::check_exit_code(&report))
+                    }
+                    refusal => Err(refusal.into_error()),
+                };
+                if let Some(moved) = &moved {
+                    eprintln!("{moved}");
+                }
+                return code;
+            }
+            Decision::ReadyToSend(send) => {
+                warn_moved(moved.as_deref());
+                return record_ready_to_send(
+                    ctx,
+                    &store,
+                    &st,
+                    &target,
+                    &send.target_revision,
+                    send.contribution,
+                    &send.approved.patchset_id,
+                    &send.approved.head,
+                    send.authorization,
+                );
+            }
+            Decision::Provisional(_) => bail!("authoritative decision produced a provisional plan"),
+            Decision::Merge(plan) => {
+                warn_moved(moved.as_deref());
+                plan
+            }
         };
-        let span = crate::verification_timing::span_from_ns(
-            stage_recorder.origin_ns(),
-            eval_start,
-            eval_end,
-        );
-        let observed = span.is_some();
-        stage_recorder.set_verification(Some(
-            crate::verification_timing::VerificationStageTimings {
-                kind: Some(kind),
-                span,
-                admission_ms: observed.then_some(0),
-                prepare_ms: observed.then_some(0),
-                run_ms: observed.then_some(0),
-                executed_gates: Some(0),
-                reused_gates: Some(reused_gates),
-            },
-        ));
-    }
-    let integration::Approved {
-        patchset_id: approved_patchset_id,
-        head: approved_head,
-    } = approved;
-    let base_merge_msg = message.unwrap_or_else(|| format!("merge({}): {}", st.slug, st.title));
-    let merge_msg = if actual_shape == crate::model::IntegrationShape::Merge && auto_trailers {
-        let st_with_ctx = state_with_review_context(ctx, &st)?;
-        let (stamped, _) = plan_merge_commit_trailers(
-            &ctx.cwd,
-            &st_with_ctx,
-            &policy,
-            &report.danger,
-            &approved_head,
-            evaluated_tree.as_deref(),
-            &base_merge_msg,
-        )?;
-        stamped
-    } else {
-        base_merge_msg
-    };
-
-    let wt = checkout.path.clone();
-    let slot_use = stage_recorder.time_lock(|| crate::slots::exclusive_in(&wt))?;
-    if actual_shape == crate::model::IntegrationShape::FastForward {
-        refuse_initialized_gitlink_changes(&wt, &old_target, &approved_head)?;
-    }
-    let mut prepared_stamp =
-        if actual_shape == crate::model::IntegrationShape::FastForward && auto_trailers {
+        let integration::MergePlan {
+            old_target,
+            approved,
+            evaluated_tree,
+            shape: actual_shape,
+            authorization,
+            checkout,
+            untouched,
+            ..
+        } = plan;
+        if !stage_recorder.has_verification() {
+            let reused_gates = authorization.gate_evidence.len() as u64;
+            let kind = if reused_gates > 0 {
+                crate::verification_timing::VerificationStageKind::Reused
+            } else {
+                crate::verification_timing::VerificationStageKind::NoneRequired
+            };
+            let span = crate::verification_timing::span_from_ns(
+                stage_recorder.origin_ns(),
+                eval_start,
+                eval_end,
+            );
+            let observed = span.is_some();
+            stage_recorder.set_verification(Some(
+                crate::verification_timing::VerificationStageTimings {
+                    kind: Some(kind),
+                    span,
+                    admission_ms: observed.then_some(0),
+                    prepare_ms: observed.then_some(0),
+                    run_ms: observed.then_some(0),
+                    executed_gates: Some(0),
+                    reused_gates: Some(reused_gates),
+                },
+            ));
+        }
+        let integration::Approved {
+            patchset_id: approved_patchset_id,
+            head: approved_head,
+        } = approved;
+        let base_merge_msg = message.unwrap_or_else(|| format!("merge({}): {}", st.slug, st.title));
+        let merge_msg = if actual_shape == crate::model::IntegrationShape::Merge && auto_trailers {
             let st_with_ctx = state_with_review_context(ctx, &st)?;
-            super::rewrite::prepare_auto_stamp_for_integrate(
-                ctx,
-                &store,
+            let (stamped, _) = plan_merge_commit_trailers(
+                &ctx.cwd,
                 &st_with_ctx,
-                &target,
-                &old_target,
-                &approved_head,
-                evaluated_tree.as_deref(),
                 &policy,
                 &report.danger,
-                || targets_for_branch(&store, &st.branch, &recorded_target, &target),
-            )?
+                &approved_head,
+                evaluated_tree.as_deref(),
+                &base_merge_msg,
+            )?;
+            stamped
         } else {
-            None
+            base_merge_msg
         };
-    let shipping_head = prepared_stamp
-        .as_ref()
-        .map(|stamp| stamp.new_head.clone())
-        .unwrap_or_else(|| approved_head.clone());
-    let already_contained = actual_shape == crate::model::IntegrationShape::AlreadyContained;
-    let mut ev = ctx.event(
-        &store,
-        &change_id,
-        Payload::ChangeIntegrated {
-            authority_grant_event_id: crate::replica::observed_authority(&store)?
-                .map(|a| a.grant_event_id),
-            provisional_resolutions: if crate::replica::observed_authority(&store)?.is_some_and(
-                |authority| authority.holder_repository_id.as_deref() == Some(&store.repository_id),
-            ) {
-                crate::provisional::acceptances(&st, &approved_patchset_id, &approved_head)?
+
+        let wt = checkout.path.clone();
+        let slot_use = stage_recorder.time_lock(|| crate::slots::exclusive_in(&wt))?;
+        if actual_shape == crate::model::IntegrationShape::FastForward {
+            refuse_initialized_gitlink_changes(&wt, &old_target, &approved_head)?;
+        }
+        let mut stamp_lock_interval: Option<(u64, u64)> = None;
+        let mut stamp_repo_lock = None;
+        let mut prepared_stamp =
+            if actual_shape == crate::model::IntegrationShape::FastForward && auto_trailers {
+                let lock_start = crate::verification_timing::monotonic_ns();
+                let lock = store.lock_repository_events()?;
+                let lock_end = crate::verification_timing::monotonic_ns();
+                stamp_lock_interval = lock_start.zip(lock_end).filter(|(s, e)| e >= s);
+                let st_with_ctx = state_with_review_context(ctx, &st)?;
+                let prepared = super::rewrite::prepare_auto_stamp_for_integrate(
+                    ctx,
+                    &store,
+                    &st_with_ctx,
+                    &target,
+                    &old_target,
+                    &approved_head,
+                    evaluated_tree.as_deref(),
+                    &policy,
+                    &report.danger,
+                    || targets_for_branch(&store, &st.branch, &recorded_target, &target),
+                )?;
+                if prepared.is_some() {
+                    stamp_repo_lock = Some(lock);
+                }
+                prepared
             } else {
-                Vec::new()
+                None
+            };
+        let shipping_head = prepared_stamp
+            .as_ref()
+            .map(|stamp| stamp.new_head.clone())
+            .unwrap_or_else(|| approved_head.clone());
+        let already_contained = actual_shape == crate::model::IntegrationShape::AlreadyContained;
+        let authority_holds_local =
+            crate::replica::observed_authority(&store)?.is_some_and(|authority| {
+                authority.holder_repository_id.as_deref() == Some(&store.repository_id)
+            });
+        let mut ev = ctx.event(
+            &store,
+            &change_id,
+            Payload::ChangeIntegrated {
+                authority_grant_event_id: crate::replica::observed_authority(&store)?
+                    .map(|a| a.grant_event_id),
+                provisional_resolutions: if authority_holds_local {
+                    crate::provisional::acceptances(&st, &approved_patchset_id, &shipping_head)?
+                } else {
+                    Vec::new()
+                },
+                integrated_commit: old_target.clone(),
+                source_patchset_id: approved_patchset_id.clone(),
+                source_head: shipping_head.clone(),
+                target_branch: target.clone(),
+                target_before: old_target.clone(),
+                authorization: Some(authorization),
+                already_contained,
+                shape: Some(actual_shape),
+                started_at: Some(started_at),
+                landing: None,
+                stage_timings: None,
             },
-            integrated_commit: old_target.clone(),
-            source_patchset_id: approved_patchset_id.clone(),
-            source_head: shipping_head.clone(),
-            target_branch: target.clone(),
-            target_before: old_target.clone(),
-            authorization: Some(authorization),
-            already_contained,
-            shape: Some(actual_shape),
-            started_at: Some(started_at),
-            landing: None,
-            stage_timings: None,
-        },
-    )?;
-    let stamped_used = prepared_stamp.is_some();
-    let mut stamp_published = false;
-    let mut ref_update_interval: Option<(u64, u64)> = None;
-    let mut stamp_lock_interval: Option<(u64, u64)> = None;
-    let merged = (|| -> Result<String> {
+        )?;
+        let stamped_used = prepared_stamp.is_some();
+        let mut stamp_published = false;
+        let mut ref_update_interval: Option<(u64, u64)> = None;
+        let merged = (|| -> Result<String> {
         report_untouched(&checkout, &untouched);
         if checkout.switch_from.is_some() {
             gitio::checkout(&checkout.path, &target).with_context(|| {
@@ -10050,10 +10133,6 @@ fn integrate_one(
             bail!("target moved during integration before merge; nothing recorded");
         }
         if let Some(stamp) = &mut prepared_stamp {
-            let lock_start = crate::verification_timing::monotonic_ns();
-            let lock = store.lock_repository_events()?;
-            let lock_end = crate::verification_timing::monotonic_ns();
-            stamp_lock_interval = lock_start.zip(lock_end).filter(|(s, e)| e >= s);
             store.ensure_repository_event_allowed(&stamp.event)?;
             let ref_start = crate::verification_timing::monotonic_ns();
             gitio::update_refs(&wt, &stamp.ref_updates)?;
@@ -10166,7 +10245,7 @@ fn integrate_one(
                 },
                 stamp.event.event_id,
             );
-            drop(lock);
+            stamp_repo_lock.take();
             return Ok(merged);
         }
         let merged = if already_contained {
@@ -10304,112 +10383,131 @@ fn integrate_one(
         };
         transition_failure(&wt, &target, recovery_head, error)
     })?;
-    if stamped_used {
-        gitio::forget_mutable_answers();
-        st = store.state(&change_id)?;
-        st.target_branch = target.clone();
-    }
-    if let Some((start, end)) = stamp_lock_interval {
-        stage_recorder.record_lock_interval(Some(start), Some(end));
-    }
-    if let Some((start, end)) = ref_update_interval {
-        stage_recorder.record_ref_update(Some(start), Some(end));
-    }
-    if let Payload::ChangeIntegrated {
-        integrated_commit,
-        stage_timings,
-        ..
-    } = &mut ev.payload
-    {
-        *integrated_commit = merged.clone();
-        *stage_timings = stage_recorder.build().map(Box::new);
-    }
-    ev.created_at = chrono::Utc::now();
-    if let Err(error) = store.append_local_event(&mut ev) {
-        let publication = store.event_is_published(&ev);
-        let (publication, next) = match publication {
+        if stamped_used {
+            gitio::forget_mutable_answers();
+            st = store.state(&change_id)?;
+            st.target_branch = target.clone();
+        }
+        if let Some((start, end)) = stamp_lock_interval {
+            stage_recorder.record_lock_interval(Some(start), Some(end));
+        }
+        if let Some((start, end)) = ref_update_interval {
+            stage_recorder.record_ref_update(Some(start), Some(end));
+        }
+        if let Payload::ChangeIntegrated {
+            provisional_resolutions,
+            integrated_commit,
+            stage_timings,
+            ..
+        } = &mut ev.payload
+        {
+            if stamped_used && authority_holds_local {
+                *provisional_resolutions =
+                    crate::provisional::acceptances(&st, &approved_patchset_id, &shipping_head)?;
+            }
+            *integrated_commit = merged.clone();
+            *stage_timings = stage_recorder.build().map(Box::new);
+        }
+        ev.created_at = chrono::Utc::now();
+        if let Err(error) = store.append_local_event(&mut ev) {
+            let publication = store.event_is_published(&ev);
+            let (publication, next) = match publication {
             Ok(true) => ("published", "Do not retry integration. The closure is visible but its durability is unconfirmed; restore ledger durability, inspect arc show and perform any remaining retention or checkout cleanup."),
             Ok(false) => ("absent", "Repair ledger writability, confirm the reported Git state and approved head, then retry integration to record the already-contained closure."),
             Err(_) => ("unknown", "Restore ledger readability and inspect the exact event before choosing recovery; do not retry integration until publication is known."),
         };
-        let cause = anyhow::anyhow!(
+            let cause = anyhow::anyhow!(
             "closure publication failed for event {}: {error:#}; publication state={publication}. {next}",
             ev.event_id
         );
-        return Err(integration_recovery(&wt, &target, cause));
-    }
-    if let Err(error) =
-        crate::base_pass::record(ctx, &store, &ev, &st, || Ok(ctx.declarations(&st)?.gates))
-    {
-        eprintln!("warning: integration recorded; baseline unavailable: {error:#}");
-    }
-    if let Some(rank) = pending_final_round_importance {
-        let importance_result = store.state(&change_id).and_then(|integrated| {
-            super::audit::record_debt_importance_locked(
-                ctx,
-                &store,
-                &integrated,
-                rank,
-                None,
-                &ev.event_id,
-            )
-        });
-        if let Err(error) = importance_result {
-            eprintln!(
+            return Err(integration_recovery(&wt, &target, cause));
+        }
+        if let Err(error) =
+            crate::base_pass::record(ctx, &store, &ev, &st, || Ok(ctx.declarations(&st)?.gates))
+        {
+            eprintln!("warning: integration recorded; baseline unavailable: {error:#}");
+        }
+        if let Some(rank) = pending_final_round_importance {
+            let importance_result = store.state(&change_id).and_then(|integrated| {
+                super::audit::record_debt_importance_locked(
+                    ctx,
+                    &store,
+                    &integrated,
+                    rank,
+                    None,
+                    &ev.event_id,
+                )
+            });
+            if let Err(error) = importance_result {
+                eprintln!(
                 "warning: integration recorded; could not record debt importance ({}): {error:#}. Run `arc debt {} --importance {}`.",
                 rank.as_str(),
                 change_id,
                 rank.as_str(),
             );
+            }
         }
-    }
-    // Git updates the checkout before the ledger records the closure.
-    // Retention and worktree cleanup are post-closure maintenance and may
-    // invoke Git hooks or other arc commands, so no state lock spans them.
-    drop(transition);
-    drop(graph);
-    drop(target_lock);
-    if already_contained {
-        println!("integrated: {merged} (already contained {approved_head}; no merge created)");
-    } else {
-        println!("integrated: {merged}");
-    }
-    println!("event: {}", ev.event_id);
-    if let Err(error) = release_retention_refs(ctx, &change_id, Some(&merged)) {
-        eprintln!(
+        // Git updates the checkout before the ledger records the closure.
+        // Retention and worktree cleanup are post-closure maintenance and may
+        // invoke Git hooks or other arc commands, so no state lock spans them.
+        drop(transition);
+        drop(graph);
+        drop(target_lock);
+        if already_contained {
+            println!("integrated: {merged} (already contained {approved_head}; no merge created)");
+        } else {
+            println!("integrated: {merged}");
+        }
+        println!("event: {}", ev.event_id);
+        if let Err(error) = release_retention_refs(ctx, &change_id, Some(&merged)) {
+            eprintln!(
             "warning: integration recorded; retention cleanup failed: {error:#}. Remaining refs under {}, {} and {} stay pinned",
             gitio::retention_prefix(&change_id),
             gitio::tree_retention_prefix(&change_id),
             gitio::retained_prefix(&change_id),
         );
-    }
-    if let Some(advisory) = crate::status::missing_changelog_advisory(&st, Some(&ctx.cwd)) {
-        eprintln!("advice: {}", advisory.detail);
-    }
-    crate::journal::auto_log(
-        ctx,
-        &st.slug,
-        &format!("integrated {change_id} at {merged}"),
-    );
-    advise_plan_promotions(&store, &st);
-    crate::host::t3::emit_settle_cues(&[&st], json);
-    super::slots::release_change_slot(ctx, &store, &st, Some(&merged), Some(&st.branch));
-
-    if selection.cleanup.enabled {
-        let checkout = cleanup_checkout.as_deref().unwrap_or(&ctx.cwd);
-        if let Err(error) =
-            cleanup::cleanup_integrated_change(ctx, &st, &wt, checkout, &selection.cleanup)
-        {
-            eprintln!(
-                "warning: integration recorded; cleanup for branch {} failed: {error:#}",
-                st.branch
-            );
-            println!("kept branch {}: cleanup could not complete", st.branch);
         }
+        if let Some(advisory) = crate::status::missing_changelog_advisory(&st, Some(&ctx.cwd)) {
+            eprintln!("advice: {}", advisory.detail);
+        }
+        crate::journal::auto_log(
+            ctx,
+            &st.slug,
+            &format!("integrated {change_id} at {merged}"),
+        );
+        advise_plan_promotions(&store, &st);
+        crate::host::t3::emit_settle_cues(&[&st], json);
+        super::slots::release_change_slot(ctx, &store, &st, Some(&merged), Some(&st.branch));
+
+        if selection.cleanup.enabled {
+            let checkout = cleanup_checkout.as_deref().unwrap_or(&ctx.cwd);
+            if let Err(error) =
+                cleanup::cleanup_integrated_change(ctx, &st, &wt, checkout, &selection.cleanup)
+            {
+                eprintln!(
+                    "warning: integration recorded; cleanup for branch {} failed: {error:#}",
+                    st.branch
+                );
+                println!("kept branch {}: cleanup could not complete", st.branch);
+            }
+        }
+        drop(slot_use);
+        super::slots::warm_after_integration(ctx);
+        Ok(0)
+    })();
+    // A publication failure's own message already names the event and its
+    // state; any other later refusal leaves a debt the caller must be told is
+    // in the ledger.
+    let refused = match &result {
+        Ok(code) => *code != 0,
+        Err(error) => error
+            .downcast_ref::<super::audit::DebtPublicationFailure>()
+            .is_none(),
+    };
+    if let Some(receipt) = debt_receipt.filter(|_| refused) {
+        eprintln!("{}", receipt.summary());
     }
-    drop(slot_use);
-    super::slots::warm_after_integration(ctx);
-    Ok(0)
+    result
 }
 
 /// The closure that satisfied each of the change's prerequisites, followed

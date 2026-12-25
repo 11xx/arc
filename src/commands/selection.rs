@@ -458,9 +458,6 @@ pub fn select(ctx: &Ctx, args: SelectArgs) -> Result<i32> {
     };
     let declarations = candidate_declarations(ctx, &st, &chosen.tree)?;
     let _confinement = crate::confinement::Scope::new(&declarations.gates.confine);
-    if declarations.gates.has_budgets() {
-        store.adopt_budgets()?;
-    }
     if declarations.target_unreadable {
         bail!(
             "target-unreadable: {} cannot be resolved, so nothing says what {} owes",
@@ -599,6 +596,9 @@ pub fn select(ctx: &Ctx, args: SelectArgs) -> Result<i32> {
         )?;
         ledger.record(&event)?;
         ctx.ensure_declared_actor(&store)?;
+        if declarations.gates.has_budgets() {
+            store.adopt_budgets()?;
+        }
         store.append_local_repository_event(&mut event)?;
         println!("selection: {}", event.event_id);
         println!("chosen: {}", args.chosen);
@@ -713,9 +713,6 @@ fn promote_selection(ctx: &Ctx, store: &Store, selection_id: &str, recover: bool
         return Ok(1);
     }
     let declarations = candidate_declarations(ctx, &st, &selection.tree)?;
-    if declarations.gates.has_budgets() {
-        store.adopt_budgets()?;
-    }
     for (name, gate) in declarations.gates.required_for(&st.profile) {
         let evaluation = selection
             .evaluations
@@ -763,6 +760,9 @@ fn promote_selection(ctx: &Ctx, store: &Store, selection_id: &str, recover: bool
             &head,
             Some(&selection.tree),
         )?;
+    }
+    if declarations.gates.has_budgets() {
+        store.adopt_budgets()?;
     }
     let commit = gitio::commit_tree_committed_by(
         &ctx.cwd,

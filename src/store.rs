@@ -2959,7 +2959,7 @@ impl Store {
         }
         let introduced_in = match payload {
             Payload::GateBaselineRecorded { .. } | Payload::VerificationBaseReused { .. } => {
-                Some(9)
+                Some(10)
             }
             // An older reader ignores the field and keeps a finding resolved
             // that the event reopens, so it must refuse the store instead.
@@ -3212,9 +3212,29 @@ impl Store {
         let body = serde_json::to_vec_pretty(&cfg)?;
         let temporary = config_path.with_extension(format!("json.{}", ids::new_identifier()));
         forget_shared_reads(Some(&self.root));
-        fs::write(&temporary, &body)?;
-        fs::rename(&temporary, &config_path)
-            .with_context(|| format!("cannot stamp store format in {}", config_path.display()))
+        let publish = (|| -> Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .with_context(|| format!("cannot create {}", temporary.display()))?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &config_path).with_context(|| {
+                format!("cannot stamp store format in {}", config_path.display())
+            })?;
+            let directory = File::open(&self.root)
+                .with_context(|| format!("cannot fsync {}", self.root.display()))?;
+            directory
+                .sync_all()
+                .with_context(|| format!("cannot fsync {}", self.root.display()))?;
+            Ok(())
+        })();
+        if publish.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        publish
     }
 
     /// Repair stores written during the format-3 omission window. Those
@@ -3432,7 +3452,8 @@ impl Store {
             joined = crate::landing::with_derived(events, derived);
             joined.as_slice()
         };
-        if events
+        let full_repo_events;
+        let reduction_repo_events = if events
             .iter()
             .any(|event| matches!(event.payload, Payload::VerificationBaseReused { .. }))
         {
@@ -3442,17 +3463,20 @@ impl Store {
                 .and_then(Path::parent)
                 .and_then(Path::parent)
                 .context("base-pass replay needs the retained Git object store")?;
-            let full_repo_events = self.repository_events()?;
+            full_repo_events = self.repository_events()?;
             crate::base_pass::validate_events(cwd, events, &full_repo_events, scope)?;
-        }
+            full_repo_events.as_slice()
+        } else {
+            repository_events
+        };
         let mut state = crate::state::reduce_following_with_shared_rewrites(
             events,
             rewrites,
-            repository_events,
+            reduction_repo_events,
         )?;
         state.review_clearance = self.review_clearance;
         state.budget_suspensions =
-            crate::gate_suspension::recorded(repository_events, &self.repository_id);
+            crate::gate_suspension::recorded(reduction_repo_events, &self.repository_id);
         state.privilege_scope = Some(Arc::clone(scope));
         if let Some(git_dir) = self.review_context_git_dir() {
             state.review_context = crate::review_context::load(git_dir, &state, None);
@@ -3469,7 +3493,7 @@ impl Store {
         let mut round_trip = std::mem::take(&mut state.round_trip);
         round_trip.join(
             &state,
-            repository_events,
+            reduction_repo_events,
             &crate::custody::Custody::at(&self.root),
         );
         state.round_trip = round_trip;
@@ -4769,7 +4793,16 @@ impl Store {
             .any(|(id, existing)| id == event_id && !same_repository_event(existing, &incoming)))
     }
 
+    #[cfg(test)]
     pub fn publish_import(&self, batch: &ImportBatch) -> Result<()> {
+        self.publish_import_with_budget_adoption(batch, false)
+    }
+
+    pub(crate) fn publish_import_with_budget_adoption(
+        &self,
+        batch: &ImportBatch,
+        adopt_budgets: bool,
+    ) -> Result<()> {
         self.refuse_read_only()?;
         let _ledger = self.lock_event_ids()?;
         #[cfg(debug_assertions)]
@@ -4884,11 +4917,12 @@ impl Store {
             message: format!("batch directory preparation failed: {error:#}"),
         })?;
         let path = dir.join(format!("{}.json", ids::new_identifier()));
-        if batch
-            .events
-            .iter()
-            .chain(&batch.repository_events)
-            .any(has_budget_semantics)
+        if adopt_budgets
+            || batch
+                .events
+                .iter()
+                .chain(&batch.repository_events)
+                .any(has_budget_semantics)
         {
             self.stamp_format_locked(9)?;
         }
@@ -4900,14 +4934,10 @@ impl Store {
         {
             self.stamp_format_locked(10)?;
         }
+        self.stamp_format_locked(7)?;
         crate::replica::write_exclusive(&path, &serde_json::to_vec_pretty(batch)?).context(
             "import admission publication failed; inspect the published batch before retrying",
         )?;
-        self.stamp_format_locked(7)
-            .map_err(|error| crate::model::OperationFailure {
-                published: true,
-                message: format!("store-format maintenance failed: {error:#}"),
-            })?;
         Ok(())
     }
 
@@ -5303,7 +5333,7 @@ mod closed_cache {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    const CACHE_VERSION: u32 = 4;
+    const CACHE_VERSION: u32 = 5;
     const SUBDIR: &str = "closed-states";
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -5389,7 +5419,7 @@ mod closed_cache {
         sha256: String,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Clone, Serialize, Deserialize)]
     pub(super) struct CachedSessionWriter {
         pub(super) harness: String,
         pub(super) session: String,
@@ -6572,8 +6602,9 @@ mod closed_cache {
         if ids::validate_id_component(change_id).is_err() {
             return None;
         }
+        let events = read.held_events(change_id).ok();
         // Skip caching changes with VerificationBaseReused so cross-change reuse stays derived live.
-        if let Ok(events) = read.held_events(change_id) {
+        if let Some(events) = &events {
             if events
                 .iter()
                 .any(|event| matches!(event.payload, Payload::VerificationBaseReused { .. }))
@@ -6601,11 +6632,13 @@ mod closed_cache {
                 racy_file_hashes.insert(file.stem.clone(), sha);
             }
         }
-        let writers = read
-            .store
-            .held_writers(change_id)
-            .map(|w| compact_writers(&w))
-            .unwrap_or_default();
+        let writers = if let Some(w) = read.store.held_writers(change_id) {
+            compact_writers(&w)
+        } else if let Some(events) = &events {
+            compact_writers(&SessionWriter::of(events))
+        } else {
+            return None;
+        };
         Some(SummaryEntry {
             overlay_digest,
             accepted_target: crate::declarations::accepted_target(state).to_string(),
@@ -6792,6 +6825,7 @@ mod closed_cache {
             events_dir_present: bool,
             events_digest: String,
             racy_file_hashes: BTreeMap<String, String>,
+            writers: Vec<CachedSessionWriter>,
         }
 
         enum Outcome {
@@ -6826,6 +6860,7 @@ mod closed_cache {
                         events_dir_present: entry.events_dir_present,
                         events_digest: entry.events_digest.clone(),
                         racy_file_hashes: entry.racy_file_hashes.clone(),
+                        writers: entry.writers.clone(),
                     };
                     if let Some((state, writers)) = hydrate_summary_state(read, change_id, entry) {
                         crate::perf::cache("closed_change_states", true);
@@ -6955,11 +6990,6 @@ mod closed_cache {
                 if let Ok(state) = &states_out[idx] {
                     if let Some(summary) = crate::state::CachedClosedSummary::from_state(state) {
                         let change_id = &change_ids[idx];
-                        let writers = read
-                            .store
-                            .held_writers(change_id)
-                            .map(|w| compact_writers(&w))
-                            .unwrap_or_default();
                         new_entries.insert(
                             change_id.clone(),
                             SummaryEntry {
@@ -6968,7 +6998,7 @@ mod closed_cache {
                                 events_dir_present: meta.events_dir_present,
                                 events_digest: meta.events_digest,
                                 racy_file_hashes: meta.racy_file_hashes,
-                                writers,
+                                writers: meta.writers,
                                 summary,
                             },
                         );
@@ -9209,5 +9239,341 @@ mod budget_format_tests {
             warm_auth.gates["unit"].budget_mode,
             Some(BudgetMode::Advisory)
         );
+    }
+
+    #[test]
+    fn stamp_format_for_base_pass_payloads_requires_format_ten() {
+        let zero = "0".repeat(40);
+        let dummy_digest = format!("sha256:{}", "a".repeat(64));
+        let baseline = crate::base_pass::Baseline {
+            project_id: "repo".into(),
+            repository_id: "repo".into(),
+            target: "master".into(),
+            revision: zero.clone(),
+            tree: zero.clone(),
+            profile: "local".into(),
+            completion: crate::base_pass::Completion {
+                event_id: "01J00000000000000000000003".into(),
+                repository_id: "repo".into(),
+                digest: dummy_digest.clone(),
+                event_type: "change-integrated".into(),
+                target: "master".into(),
+                revision: zero.clone(),
+                gate_evidence: BTreeMap::new(),
+            },
+            gates: BTreeMap::new(),
+        };
+        let reuse = crate::base_pass::Reuse {
+            baseline_event_id: "01J00000000000000000000004".into(),
+            baseline_digest: dummy_digest,
+            gate: "unit".into(),
+            revision: zero.clone(),
+            tree: zero.clone(),
+            against_target: None,
+            changed_paths: Vec::new(),
+            algorithm: "arc-base-paths/1".into(),
+            target_revision: zero.clone(),
+        };
+        let payloads = [
+            (
+                "gate-baseline-recorded",
+                Payload::GateBaselineRecorded {
+                    baseline: Box::new(baseline),
+                },
+            ),
+            (
+                "verification-base-reused",
+                Payload::VerificationBaseReused {
+                    run_id: "01J00000000000000000000005".into(),
+                    gate: "unit".into(),
+                    revision: zero.clone(),
+                    tree: zero,
+                    witness: Box::new(reuse),
+                },
+            ),
+        ];
+        for (label, payload) in payloads {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(
+                root.path().join("config.json"),
+                serde_json::to_vec(&StoreConfig {
+                    schema_version: 9,
+                    repository_id: "repo".into(),
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let store = Store::open_at(root.path()).unwrap().unwrap();
+            store.stamp_format_for(&payload).unwrap();
+            let config: StoreConfig =
+                serde_json::from_slice(&fs::read(root.path().join("config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(config.schema_version, 10, "{label}");
+            assert!(
+                ensure_readable_format_at(config.schema_version, 9).is_err(),
+                "{label} must fence format-9 readers"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_repo_inputs_reads_verification_base_reused_without_unreadable_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        run_git(&["init", "-b", "master"]);
+        run_git(&["config", "user.name", "Tester"]);
+        run_git(&["config", "user.email", "tester@example.com"]);
+        fs::create_dir_all(repo.join(".arc")).unwrap();
+        fs::write(
+            repo.join(".arc/gates.toml"),
+            "[selection]\nbase_passes = true\ninert = ['**/*.md']\n[gates.unit]\ncommand = 'true'\npaths = ['src/']\nevents = ['integration']\n",
+        )
+        .unwrap();
+        run_git(&["add", ".arc/gates.toml"]);
+        run_git(&["commit", "-m", "init gates"]);
+        let base_commit = run_git(&["rev-parse", "HEAD"]);
+        let base_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+
+        fs::write(repo.join("notes.md"), "doc only\n").unwrap();
+        run_git(&["add", "notes.md"]);
+        run_git(&["commit", "-m", "docs change"]);
+        let head_commit = run_git(&["rev-parse", "HEAD"]);
+        let head_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+
+        let gates = crate::gates::load_at(repo, &base_commit).unwrap();
+        let gate = &gates.gates["unit"];
+        let declaration = crate::gates::declaration_value(gate);
+        let identity = crate::gates::declaration_identity(gate);
+
+        let now = chrono::Utc::now();
+        let make_id = |seq: u64| {
+            ulid::Ulid::from_parts(1_700_000_000_000 + seq * 1000, seq as u128).to_string()
+        };
+        let run_id = make_id(1);
+        let exec_id = make_id(2);
+        let completion_id = make_id(3);
+        let baseline_id = make_id(4);
+        let opened_id = make_id(5);
+        let change_run_id = make_id(6);
+        let reuse_id = make_id(7);
+
+        let baseline = crate::base_pass::Baseline {
+            project_id: "repo".into(),
+            repository_id: "repo".into(),
+            target: "master".into(),
+            revision: base_commit.clone(),
+            tree: base_tree.clone(),
+            profile: "local".into(),
+            completion: crate::base_pass::Completion {
+                event_id: completion_id,
+                repository_id: "repo".into(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+                event_type: "change-integrated".into(),
+                target: "master".into(),
+                revision: base_commit.clone(),
+                gate_evidence: BTreeMap::from([("unit".into(), exec_id.clone())]),
+            },
+            gates: BTreeMap::from([(
+                "unit".into(),
+                crate::base_pass::Entry {
+                    declaration,
+                    identity: identity.clone(),
+                    authorized_identity: identity.clone(),
+                    budget_ms: None,
+                    execution: crate::base_pass::Execution {
+                        event_id: exec_id,
+                        digest: format!("sha256:{}", "b".repeat(64)),
+                        repository_id: "repo".into(),
+                        change_id: "prior-chg".into(),
+                        created_at: now,
+                        gate: Some("unit".into()),
+                        run_id: Some(run_id.clone()),
+                        revision: base_commit.clone(),
+                        tree: Some(base_tree.clone()),
+                        tested_tree: Some(base_tree),
+                        declaration: Some(identity),
+                        command: "true".into(),
+                        timeout_seconds: None,
+                        result: crate::model::VerifyResult::Pass,
+                        exit_code: Some(0),
+                        attested: false,
+                        worktree_dirty: Some(false),
+                        tree_moved: false,
+                        timed_out: false,
+                        environment: None,
+                        hostname: "host".into(),
+                        timing: crate::verification_timing::VerificationTiming {
+                            run_ms: Some(10),
+                            ..Default::default()
+                        },
+                    },
+                    run: crate::base_pass::Run {
+                        event_id: run_id.clone(),
+                        digest: format!("sha256:{}", "c".repeat(64)),
+                        repository_id: "repo".into(),
+                        change_id: "prior-chg".into(),
+                        revision: base_commit.clone(),
+                        profile: Some("local".into()),
+                        event: crate::model::GateEvent::Integration,
+                        gate: crate::model::VerificationRunGate {
+                            name: "unit".into(),
+                            command: "true".into(),
+                            timeout_seconds: None,
+                        },
+                    },
+                },
+            )]),
+        };
+        let witness = crate::base_pass::Reuse {
+            baseline_event_id: baseline_id.clone(),
+            baseline_digest: crate::base_pass::digest(&baseline),
+            gate: "unit".into(),
+            revision: head_commit.clone(),
+            tree: head_tree.clone(),
+            against_target: None,
+            changed_paths: vec!["notes.md".into()],
+            algorithm: "arc-base-paths/1".into(),
+            target_revision: base_commit.clone(),
+        };
+
+        let store_root = repo.join(".git").join("arc");
+        let change_id = "base-reuse-a1b2c3";
+        let repo_events_dir = store_root.join("repository").join("events");
+        let change_events_dir = store_root.join("changes").join(change_id).join("events");
+        fs::create_dir_all(&repo_events_dir).unwrap();
+        fs::create_dir_all(&change_events_dir).unwrap();
+        fs::write(
+            store_root.join("config.json"),
+            serde_json::to_vec(&StoreConfig {
+                schema_version: 10,
+                repository_id: "repo".into(),
+                created_at: now,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let make_event = |event_id: String, scope: &str, payload: Payload| Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id,
+            repository_id: "repo".into(),
+            change_id: scope.into(),
+            actor: "tester".into(),
+            actor_source: Some(ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            model: None,
+            model_provenance: Default::default(),
+            harness: None,
+            session: None,
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            created_at: now,
+            payload,
+        };
+
+        let baseline_event = make_event(
+            baseline_id.clone(),
+            Store::REPOSITORY_SCOPE,
+            Payload::GateBaselineRecorded {
+                baseline: Box::new(baseline),
+            },
+        );
+        fs::write(
+            repo_events_dir.join(format!("{baseline_id}.json")),
+            serde_json::to_vec(&baseline_event).unwrap(),
+        )
+        .unwrap();
+
+        let opened_payload: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "base-reuse",
+            "title": "Base reuse",
+            "profile": "local",
+            "target_branch": "master",
+            "branch": "arc/base-reuse",
+            "base": base_commit,
+            "blocked_by": [],
+            "tags": []
+        }))
+        .unwrap();
+        let opened_event = make_event(opened_id.clone(), change_id, opened_payload);
+        fs::write(
+            change_events_dir.join(format!("{opened_id}.json")),
+            serde_json::to_vec(&opened_event).unwrap(),
+        )
+        .unwrap();
+
+        let run_started_event = make_event(
+            change_run_id.clone(),
+            change_id,
+            Payload::VerificationRunStarted {
+                profile: Some("local".into()),
+                event: crate::model::GateEvent::Integration,
+                revision: head_commit.clone(),
+                mode: crate::model::VerificationRunMode::Declared,
+                skip_green: false,
+                gates: vec![crate::model::VerificationRunGate {
+                    name: "unit".into(),
+                    command: "true".into(),
+                    timeout_seconds: None,
+                }],
+            },
+        );
+        fs::write(
+            change_events_dir.join(format!("{change_run_id}.json")),
+            serde_json::to_vec(&run_started_event).unwrap(),
+        )
+        .unwrap();
+
+        let reuse_event = make_event(
+            reuse_id.clone(),
+            change_id,
+            Payload::VerificationBaseReused {
+                run_id: change_run_id,
+                gate: "unit".into(),
+                revision: head_commit,
+                tree: head_tree,
+                witness: Box::new(witness),
+            },
+        );
+        fs::write(
+            change_events_dir.join(format!("{reuse_id}.json")),
+            serde_json::to_vec(&reuse_event).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open_at(&store_root).unwrap().unwrap();
+        let (cold, cold_skipped) = store.read_orientation_states().unwrap();
+        assert!(cold_skipped.is_empty(), "cold skipped: {cold_skipped:?}");
+        assert_eq!(cold[change_id].verifications.len(), 1);
+        let repo_inputs_path = store_root.join("cache").join("repo-inputs-v1.json");
+        assert!(repo_inputs_path.is_file());
+        let repo_inputs: serde_json::Value =
+            serde_json::from_slice(&fs::read(&repo_inputs_path).unwrap()).unwrap();
+        assert_eq!(repo_inputs["has_gate_baselines"], serde_json::json!(true));
+
+        let (warm, warm_skipped) = store.read_orientation_states().unwrap();
+        assert!(warm_skipped.is_empty(), "warm skipped: {warm_skipped:?}");
+        assert_eq!(warm[change_id].verifications.len(), 1);
     }
 }

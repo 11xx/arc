@@ -6900,6 +6900,8 @@ mod closed_cache_codec {
         replayed_identical_from: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay_origin: Option<(String, String)>,
+        #[serde(default)]
+        mechanical_rebase: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brief_ref: Option<BriefRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6942,7 +6944,7 @@ mod closed_cache_codec {
                 merge_base,
                 replayed_identical_from,
                 replay_origin,
-                mechanical_rebase: _,
+                mechanical_rebase,
                 brief_ref,
                 brief_version,
                 author,
@@ -6974,6 +6976,7 @@ mod closed_cache_codec {
                 merge_base: merge_base.clone(),
                 replayed_identical_from: replayed_identical_from.clone(),
                 replay_origin: replay_origin.clone(),
+                mechanical_rebase: *mechanical_rebase,
                 brief_ref: brief_ref.clone(),
                 brief_version: *brief_version,
                 author: author.clone(),
@@ -7008,7 +7011,7 @@ mod closed_cache_codec {
                 merge_base: self.merge_base,
                 replayed_identical_from: self.replayed_identical_from,
                 replay_origin: self.replay_origin,
-                mechanical_rebase: false,
+                mechanical_rebase: self.mechanical_rebase,
                 brief_ref: self.brief_ref,
                 brief_version: self.brief_version,
                 author: self.author,
@@ -7801,6 +7804,14 @@ mod closed_cache_codec {
         }
     }
 
+    #[derive(Serialize, Deserialize)]
+    struct CachedRoleAssertionMeta {
+        role: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_patchset: Option<usize>,
+    }
+
     /// Serialized cache payload for a closed `ChangeState`.
     #[derive(Serialize, Deserialize)]
     pub(crate) struct CachedChangeState {
@@ -7821,6 +7832,8 @@ mod closed_cache_codec {
         change_id: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         contribution_roles: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        contribution_role_meta: Vec<CachedRoleAssertionMeta>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         role_corrections: Vec<RoleCorrectionEntry>,
         slug: String,
@@ -7953,7 +7966,7 @@ mod closed_cache_codec {
                 model_attributions,
                 change_id,
                 contribution_roles,
-                contribution_role_meta: _,
+                contribution_role_meta,
                 role_corrections,
                 slug,
                 title,
@@ -8064,6 +8077,14 @@ mod closed_cache_codec {
                 model_attributions: model_attributions.clone(),
                 change_id: change_id.clone(),
                 contribution_roles: contribution_roles.clone(),
+                contribution_role_meta: contribution_role_meta
+                    .iter()
+                    .map(|((role, value), meta)| CachedRoleAssertionMeta {
+                        role: role.clone(),
+                        value: value.clone(),
+                        after_patchset: meta.after_patchset,
+                    })
+                    .collect(),
                 role_corrections: role_corrections.clone(),
                 slug: slug.clone(),
                 title: title.clone(),
@@ -8176,7 +8197,18 @@ mod closed_cache_codec {
                 model_attributions: self.model_attributions,
                 change_id: self.change_id,
                 contribution_roles: self.contribution_roles,
-                contribution_role_meta: BTreeMap::new(),
+                contribution_role_meta: self
+                    .contribution_role_meta
+                    .into_iter()
+                    .map(|entry| {
+                        (
+                            (entry.role, entry.value),
+                            RoleAssertionMeta {
+                                after_patchset: entry.after_patchset,
+                            },
+                        )
+                    })
+                    .collect(),
                 role_corrections: self.role_corrections,
                 slug: self.slug,
                 title: self.title,
@@ -8274,9 +8306,9 @@ mod closed_cache_codec {
     /// read-only orientation views (`list --open`, `debt-list`, `inbox`,
     /// `resume --startup`, `catchup`). Omits heavy per-change histories
     /// (`verifications`, `closure.authorization`, `verification_runs`,
-    /// `verdicts`, `messages`, `comments`, `changelog`) and retains full
-    /// debt/patchset/brief/attribution fields only for closed changes with
-    /// outstanding audit debt or deferred findings.
+    /// `messages`, `comments`, `changelog`) and retains full
+    /// debt/patchset/verdict/brief/attribution fields only for closed changes
+    /// with outstanding audit debt or deferred findings.
     #[derive(Serialize, Deserialize)]
     pub(crate) struct CachedClosedSummary {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -8335,6 +8367,8 @@ mod closed_cache_codec {
         briefs: Vec<CachedBrief>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         findings: BTreeMap<String, FindingState>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        verdicts: Vec<CachedVerdictEntry>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audit_verdicts: Vec<AuditVerdictEntry>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -8400,6 +8434,15 @@ mod closed_cache_codec {
             } else {
                 BTreeMap::new()
             };
+            let verdicts = if has_outstanding_debt {
+                state
+                    .verdicts
+                    .iter()
+                    .map(CachedVerdictEntry::from_ref)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let audit_verdicts = if has_outstanding_debt {
                 state.audit_verdicts.clone()
             } else {
@@ -8454,6 +8497,7 @@ mod closed_cache_codec {
                 patchsets,
                 briefs,
                 findings: deferred_findings(&state.findings),
+                verdicts,
                 audit_verdicts,
                 audit_findings: deferred_findings(&state.audit_findings),
                 debt,
@@ -8548,7 +8592,11 @@ mod closed_cache_codec {
                 messages: Vec::new(),
                 comments: Vec::new(),
                 findings: self.findings,
-                verdicts: Vec::new(),
+                verdicts: self
+                    .verdicts
+                    .into_iter()
+                    .map(CachedVerdictEntry::into_value)
+                    .collect(),
                 external_verdicts: Vec::new(),
                 ready_to_send: None,
                 audit_verdicts: self.audit_verdicts,
@@ -10970,5 +11018,203 @@ mod tests {
         raw.as_object_mut().unwrap().remove("role_corrections");
         let legacy: CachedChangeState = serde_json::from_value(raw).unwrap();
         assert!(legacy.into_state().unwrap().role_corrections.is_empty());
+    }
+
+    #[test]
+    fn closed_cache_codec_round_trips_contribution_role_meta_mechanical_rebase_and_summary_verdicts(
+    ) {
+        let b0 = "0".repeat(40);
+        let h1 = "1".repeat(40);
+        let h2 = "2".repeat(40);
+        let debt_ts = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+        let verdict_ts = Utc.with_ymd_and_hms(2026, 1, 2, 0, 1, 0).unwrap();
+        let mut debt_event = ev(
+            "cache-fidelity",
+            Payload::DebtDeclared {
+                reason: "independent review owed".into(),
+                patchset_id: Some("ps-02".into()),
+                missing: DebtMissing::IndependentReview,
+                coverage: Vec::new(),
+                production: Some(test_production()),
+                ineligible: None,
+                replayed: None,
+                extent: None,
+            },
+        );
+        debt_event.created_at = debt_ts;
+        let mut verdict_event = ev(
+            "cache-fidelity",
+            Payload::VerdictRecorded {
+                basis: Default::default(),
+                tiebreak_reviewer: None,
+                tiebreak_target: None,
+                forge_sources: Vec::new(),
+                forge_frontier: None,
+                patchset_id: "ps-02".into(),
+                verdict: Verdict::Approved,
+                authority_observed: None,
+                causes: Vec::new(),
+                body: Some("unassessed read".into()),
+                findings: Vec::new(),
+                relation: None,
+                provisional: None,
+                dispositions: Vec::new(),
+                receipt: None,
+            },
+        );
+        verdict_event.actor = "reviewer".into();
+        verdict_event.created_at = verdict_ts;
+        let events = vec![
+            ev(
+                "cache-fidelity",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "cache-fidelity",
+                    "title": "Cache fidelity",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/cache-fidelity",
+                    "base": b0,
+                    "blocked_by": [],
+                    "tags": []
+                }))
+                .unwrap(),
+            ),
+            ev(
+                "cache-fidelity",
+                Payload::ChangeRolesAsserted {
+                    asserted: BTreeMap::from([(
+                        "Planned-by".to_string(),
+                        vec!["antigravity:gemini-4-neon#high".to_string()],
+                    )]),
+                    withdrawn: BTreeMap::new(),
+                },
+            ),
+            ev(
+                "cache-fidelity",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-01",
+                    "base": b0,
+                    "head": h1
+                }))
+                .unwrap(),
+            ),
+            ev(
+                "cache-fidelity",
+                Payload::ChangeRolesAsserted {
+                    asserted: BTreeMap::from([(
+                        "Orchestrated-by".to_string(),
+                        vec!["claude:claude-opus-4-6#high".to_string()],
+                    )]),
+                    withdrawn: BTreeMap::new(),
+                },
+            ),
+            ev(
+                "cache-fidelity",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-02",
+                    "base": b0,
+                    "head": h2,
+                    "rebase_started_at": "2026-01-01T00:00:00Z"
+                }))
+                .unwrap(),
+            ),
+            debt_event,
+            verdict_event,
+            ev(
+                "cache-fidelity",
+                Payload::ChangeIntegrated {
+                    authority_grant_event_id: None,
+                    provisional_resolutions: Vec::new(),
+                    integrated_commit: h2.clone(),
+                    source_patchset_id: "ps-02".into(),
+                    source_head: h2.clone(),
+                    target_branch: "master".into(),
+                    target_before: b0,
+                    authorization: None,
+                    already_contained: false,
+                    shape: Some(crate::model::IntegrationShape::FastForward),
+                    started_at: None,
+                    landing: None,
+                    stage_timings: None,
+                },
+            ),
+        ];
+
+        let mut reduced = reduce(&events).unwrap();
+        reduced.review_clearance = crate::policy::ReviewClearance::Assessed;
+        reduced.settle_debt();
+        assert!(!reduced.patchsets[0].mechanical_rebase);
+        assert!(reduced.patchsets[1].mechanical_rebase);
+        assert_eq!(
+            reduced
+                .contribution_role_meta
+                .get(&(
+                    "Planned-by".to_string(),
+                    "antigravity:gemini-4-neon#high".to_string()
+                ))
+                .map(|meta| meta.after_patchset),
+            Some(None)
+        );
+        assert_eq!(
+            reduced
+                .contribution_role_meta
+                .get(&(
+                    "Orchestrated-by".to_string(),
+                    "claude:claude-opus-4-6#high".to_string()
+                ))
+                .map(|meta| meta.after_patchset),
+            Some(Some(0))
+        );
+        assert!(reduced.debt_outstanding());
+        assert_eq!(
+            reduced.debt.as_ref().unwrap().findings_reads.len(),
+            1,
+            "cold reduction should retain verdict-sourced findings_reads"
+        );
+
+        // CachedChangeState round-trips contribution_role_meta and mechanical_rebase.
+        let cached = CachedChangeState::from_state(&reduced).unwrap();
+        let bytes = serde_json::to_vec(&cached).unwrap();
+        let decoded: CachedChangeState = serde_json::from_slice(&bytes).unwrap();
+        let restored = decoded.into_state().unwrap();
+        assert_eq!(
+            restored.contribution_role_meta,
+            reduced.contribution_role_meta
+        );
+        assert!(!restored.patchsets[0].mechanical_rebase);
+        assert!(restored.patchsets[1].mechanical_rebase);
+
+        // Legacy payloads missing the new fields still deserialize cleanly.
+        let mut raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        raw.as_object_mut()
+            .unwrap()
+            .remove("contribution_role_meta");
+        for patchset in raw["patchsets"].as_array_mut().unwrap() {
+            patchset
+                .as_object_mut()
+                .unwrap()
+                .remove("mechanical_rebase");
+        }
+        let legacy: CachedChangeState = serde_json::from_value(raw).unwrap();
+        let legacy_state = legacy.into_state().unwrap();
+        assert!(legacy_state.contribution_role_meta.is_empty());
+        assert!(!legacy_state.patchsets[1].mechanical_rebase);
+
+        // CachedClosedSummary preserves verdicts for debt-outstanding changes so
+        // warm hydration's settle_debt() retains findings_reads.
+        let summary = CachedClosedSummary::from_state(&reduced).unwrap();
+        let summary_bytes = serde_json::to_vec(&summary).unwrap();
+        let decoded_summary: CachedClosedSummary = serde_json::from_slice(&summary_bytes).unwrap();
+        let mut hydrated = decoded_summary.into_state();
+        hydrated.review_clearance = crate::policy::ReviewClearance::Assessed;
+        hydrated.settle_debt();
+        assert_eq!(
+            hydrated.debt.as_ref().unwrap().findings_reads.len(),
+            reduced.debt.as_ref().unwrap().findings_reads.len()
+        );
+        assert!(hydrated.patchsets[1].mechanical_rebase);
     }
 }

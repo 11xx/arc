@@ -88,11 +88,30 @@ pub fn cited(store: &Store) -> Result<Vec<Cited>> {
                 );
             }
             if let Payload::VerificationRecorded {
-                target_revision: Some(target),
+                target_revision,
+                timing,
                 ..
             } = &event.payload
             {
-                add(&event.event_id, "verification destination".into(), target);
+                if let Some(target) = target_revision {
+                    add(&event.event_id, "verification destination".into(), target);
+                }
+                if let Some([ancestor, descendant]) = timing
+                    .work_reference
+                    .as_deref()
+                    .and_then(|reference| reference.ancestry.as_ref())
+                {
+                    if crate::bundle::valid_object_id(ancestor) {
+                        add(&event.event_id, "work reference ancestry".into(), ancestor);
+                    }
+                    if crate::bundle::valid_object_id(descendant) {
+                        add(
+                            &event.event_id,
+                            "work reference ancestry".into(),
+                            descendant,
+                        );
+                    }
+                }
             }
             if let Payload::PatchsetAdded {
                 patchset_id, head, ..
@@ -116,6 +135,24 @@ pub fn cited(store: &Store) -> Result<Vec<Cited>> {
                 } if matches!(commit.len(), 40 | 64) => {
                     add(&event.event_id, format!("{finding_id} disposition"), commit)
                 }
+                Payload::AuditDispositionRecorded {
+                    finding_id,
+                    commit: Some(commit),
+                    ..
+                } if matches!(commit.len(), 40 | 64) => add(
+                    &event.event_id,
+                    format!("{finding_id} audit disposition"),
+                    commit,
+                ),
+                Payload::PostIntegrationDispositionRecorded {
+                    finding_id,
+                    commit: Some(commit),
+                    ..
+                } if matches!(commit.len(), 40 | 64) => add(
+                    &event.event_id,
+                    format!("{finding_id} post-integration disposition"),
+                    commit,
+                ),
                 _ => {}
             }
         }
@@ -330,7 +367,7 @@ pub fn replayed(
     if exposed.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let rewrites = crate::rewrite::RewriteMap::load(store).unwrap_or_default();
+    let rewrites = crate::rewrite::RewriteMap::load(store)?;
     let mut to_retain = BTreeMap::new();
     for entry in cited(store)? {
         let raw = crate::rewrite::canonical_revision(&entry.commit);
@@ -378,7 +415,7 @@ pub fn delivered(
     if delivered.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let rewrites = crate::rewrite::RewriteMap::load(store).unwrap_or_default();
+    let rewrites = crate::rewrite::RewriteMap::load(store)?;
     let mut candidates: Vec<Cited> = Vec::new();
     for entry in cited(store)? {
         let raw = crate::rewrite::canonical_revision(&entry.commit);

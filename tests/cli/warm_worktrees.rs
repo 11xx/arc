@@ -243,7 +243,7 @@ fn preparation_refuses_source_index_and_untracked_path_mutations() {
     }
 }
 
-fn merged_preparation_fixture(mode: &str, command: &str) -> (Repo, PathBuf, PathBuf) {
+fn merged_preparation_fixture(mode: &str, command: &str) -> (Repo, PathBuf, String) {
     let repo = Repo::new();
     fs::create_dir_all(repo.root.join(".arc")).unwrap();
     fs::write(
@@ -264,28 +264,43 @@ fn merged_preparation_fixture(mode: &str, command: &str) -> (Repo, PathBuf, Path
         "test: declare merged-tree preparation",
     );
     repo.arc(&worktree).args(["snapshot"]).assert().success();
-    let scratch = repo.home.join(".worktrees").join(format!(
-        "{}-prepare-merge-against",
+    let scratch_prefix = format!(
+        "{}-prepare-merge-against-",
         worktree.file_name().unwrap().to_str().unwrap()
-    ));
-    (repo, worktree, scratch)
+    );
+    (repo, worktree, scratch_prefix)
+}
+
+fn find_scratch_worktrees(repo: &Repo, prefix: &str) -> Vec<std::path::PathBuf> {
+    let dir = repo.home.join(".worktrees");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+        .collect()
 }
 
 /// Claim: a preparation error removes the merged-tree evaluation checkout
 /// and its registration. Rejects a registered scratch checkout after refusal.
 #[test]
 fn merged_tree_preparation_error_removes_its_checkout() {
-    let (repo, worktree, scratch) = merged_preparation_fixture("path-stable", "exit 7");
+    let (repo, worktree, scratch_prefix) = merged_preparation_fixture("path-stable", "exit 7");
     let before = git_out(&repo.root, &["worktree", "list", "--porcelain"]);
     repo.arc(&worktree)
         .args(["verify", "--against", "master"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("path-stable preparation failed"));
+    let remaining = find_scratch_worktrees(&repo, &scratch_prefix);
     assert!(
-        !scratch.exists(),
-        "failed preparation retained {}",
-        scratch.display()
+        remaining.is_empty(),
+        "failed preparation retained {remaining:?}"
     );
     assert_eq!(
         git_out(&repo.root, &["worktree", "list", "--porcelain"]),
@@ -298,13 +313,20 @@ fn merged_tree_preparation_error_removes_its_checkout() {
 #[test]
 fn merged_tree_preparation_source_mutation_keeps_checkout_for_inspection() {
     for mode in ["source-bound", "path-stable"] {
-        let (repo, worktree, scratch) =
+        let (repo, worktree, scratch_prefix) =
             merged_preparation_fixture(mode, "printf changed > \"$ARC_WORKTREE_PATH/README.md\"");
         repo.arc(&worktree)
             .args(["verify", "--against", "master"])
             .assert()
             .failure()
             .stderr(predicates::str::contains("keeping checkout for inspection"));
+        let preserved = find_scratch_worktrees(&repo, &scratch_prefix);
+        assert_eq!(
+            preserved.len(),
+            1,
+            "expected one preserved scratch checkout, got {preserved:?}"
+        );
+        let scratch = &preserved[0];
         assert_eq!(
             fs::read_to_string(scratch.join("README.md")).unwrap(),
             "changed"
