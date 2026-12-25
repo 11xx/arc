@@ -2,12 +2,13 @@
 //! its recorded parent. Local sources expose only validated bare artifact
 //! filenames (<= 96 B); titles, paths and bodies stay off the wire.
 
-use super::{event_id, Anchor, ChangeState, Ctx, Fact, States, Store, View};
+use super::{event_id, gitio, Anchor, ChangeState, Ctx, Fact, States, Store, View};
 use crate::commands::progress::reader::{recorded_stage, ItemRow};
 use crate::commands::run::{self, RunSubject};
+use crate::config;
 use crate::ids;
 use crate::journal::{self, milestone, series, JournalEvent};
-use crate::model::{Closure, Payload};
+use crate::model::{Closure, DebtImportance, Payload};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -68,6 +69,257 @@ fn valid_session_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(super) fn valid_branch_name(value: &str) -> Option<&str> {
+    if value.is_empty()
+        || value.len() > MAX_IDENTIFIER_BYTES
+        || value.contains("..")
+        || value.contains("://")
+        || value.starts_with(['/', '.'])
+        || value.ends_with(['/', '.'])
+    {
+        return None;
+    }
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        .then_some(value)
+}
+
+#[derive(Default)]
+pub(super) struct BranchRef {
+    pub(super) upstream_track: Option<(usize, usize)>,
+}
+
+/// Batched local ref, upstream-tracking, fork, and merge-base drift snapshot
+/// populated from one `git for-each-ref` pass (plus at most one extra pass per
+/// additional distinct open-change target branch).
+#[derive(Default)]
+pub(super) struct RefSnapshot {
+    pub(super) origin_head: Option<String>,
+    pub(super) branches: BTreeMap<String, BranchRef>,
+    /// Map of `target_branch -> (branch -> commits behind target)`.
+    pub(super) drift_by_target: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+pub(super) fn parse_upstream_track(upstream: &str, track: &str) -> Option<(usize, usize)> {
+    if upstream.is_empty() {
+        return None;
+    }
+    let track = track.trim();
+    if track == "gone" {
+        return None;
+    }
+    if track.is_empty() {
+        return Some((0, 0));
+    }
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut matched = false;
+    for part in track.split(',') {
+        let part = part.trim();
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.trim().parse().ok()?;
+            matched = true;
+        } else {
+            let n = part.strip_prefix("behind ")?;
+            behind = n.trim().parse().ok()?;
+            matched = true;
+        }
+    }
+    matched.then_some((ahead, behind))
+}
+
+pub(super) fn parse_ahead_behind(field: &str) -> Option<(usize, usize)> {
+    let mut parts = field.split_whitespace();
+    let ahead = parts.next()?.parse().ok()?;
+    let behind = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((ahead, behind))
+}
+
+impl RefSnapshot {
+    pub(super) fn parse(out: &str, primary_target: Option<&str>) -> Self {
+        let mut snapshot = Self::default();
+        for line in out.lines() {
+            let mut fields = line.split('\0');
+            let Some(refname) = fields.next() else {
+                continue;
+            };
+            let _oid = fields.next();
+            let symref_short = fields.next().unwrap_or_default();
+            let upstream = fields.next().unwrap_or_default();
+            let track = fields.next().unwrap_or_default();
+            let ab = fields.next();
+            if refname == "refs/remotes/origin/HEAD" {
+                if let Some(target) = symref_short
+                    .strip_prefix("origin/")
+                    .filter(|s| !s.is_empty())
+                {
+                    snapshot.origin_head = Some(target.to_owned());
+                }
+            } else if let Some(branch) = refname.strip_prefix("refs/heads/") {
+                let upstream_track = parse_upstream_track(upstream, track);
+                snapshot
+                    .branches
+                    .insert(branch.to_owned(), BranchRef { upstream_track });
+                if let (Some(target), Some(ab)) = (primary_target, ab) {
+                    if let Some((_, behind)) = parse_ahead_behind(ab) {
+                        snapshot
+                            .drift_by_target
+                            .entry(target.to_owned())
+                            .or_default()
+                            .insert(branch.to_owned(), behind);
+                    }
+                }
+            }
+        }
+        snapshot
+    }
+
+    pub(super) fn read(cwd: &Path, needed_targets: &[&str]) -> Self {
+        let base_fmt = "--format=%(refname)%00%(objectname)%00%(symref:short)%00%(upstream)%00%(upstream:track,nobracket)";
+        let primary_target = needed_targets.iter().copied().find_map(valid_branch_name);
+        let mut snapshot = if let Some(target) = primary_target {
+            let fmt = format!("{base_fmt}%00%(ahead-behind:refs/heads/{target})");
+            match gitio::git(
+                cwd,
+                &[
+                    "for-each-ref",
+                    &fmt,
+                    "refs/heads/",
+                    "refs/remotes/origin/HEAD",
+                ],
+            ) {
+                Ok(out) => Self::parse(&out, Some(target)),
+                Err(_) => gitio::git(
+                    cwd,
+                    &[
+                        "for-each-ref",
+                        base_fmt,
+                        "refs/heads/",
+                        "refs/remotes/origin/HEAD",
+                    ],
+                )
+                .map(|out| Self::parse(&out, None))
+                .unwrap_or_default(),
+            }
+        } else {
+            gitio::git(
+                cwd,
+                &[
+                    "for-each-ref",
+                    base_fmt,
+                    "refs/heads/",
+                    "refs/remotes/origin/HEAD",
+                ],
+            )
+            .map(|out| Self::parse(&out, None))
+            .unwrap_or_default()
+        };
+
+        for &raw_target in needed_targets {
+            let Some(target) = valid_branch_name(raw_target) else {
+                continue;
+            };
+            if snapshot.drift_by_target.contains_key(target)
+                || !snapshot.branches.contains_key(target)
+            {
+                continue;
+            }
+            let fmt = format!("--format=%(refname:short)%00%(ahead-behind:refs/heads/{target})");
+            if let Ok(out) = gitio::git(cwd, &["for-each-ref", &fmt, "refs/heads/"]) {
+                let entry = snapshot
+                    .drift_by_target
+                    .entry(target.to_owned())
+                    .or_default();
+                for line in out.lines() {
+                    let mut fields = line.split('\0');
+                    if let (Some(branch), Some(ab)) = (fields.next(), fields.next()) {
+                        if let Some((_, behind)) = parse_ahead_behind(ab) {
+                            entry.insert(branch.to_owned(), behind);
+                        }
+                    }
+                }
+            }
+        }
+        snapshot
+    }
+
+    pub(super) fn default_branch(
+        &self,
+        states: &States,
+        checkout_branch: Option<&str>,
+        is_primary: bool,
+    ) -> Option<String> {
+        let working = |branch: &str| {
+            crate::commands::fork::is_fork_branch(branch)
+                || branch.starts_with("arc/")
+                || states.values().any(|s| s.branch == branch)
+        };
+        if let Some(origin) = self
+            .origin_head
+            .as_deref()
+            .filter(|b| !working(b) && self.branches.contains_key(*b))
+        {
+            return Some(origin.to_owned());
+        }
+        if is_primary {
+            if let Some(branch) =
+                checkout_branch.filter(|b| !working(b) && self.branches.contains_key(*b))
+            {
+                return Some(branch.to_owned());
+            }
+        }
+        for candidate in ["master", "main"] {
+            if self.branches.contains_key(candidate) && !working(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+        let mut non_working = self.branches.keys().filter(|b| !working(b));
+        let first = non_working.next()?;
+        non_working.next().is_none().then(|| first.clone())
+    }
+
+    pub(super) fn repo_upstream_state(
+        &self,
+        default_branch: Option<&str>,
+        checkout_branch: Option<&str>,
+    ) -> Option<Value> {
+        let branch = default_branch.or(checkout_branch)?;
+        let safe_branch = valid_branch_name(branch)?;
+        let (ahead, behind) = self.branches.get(branch)?.upstream_track?;
+        Some(json!({
+            "branch": safe_branch,
+            "upstream_ahead": ahead,
+            "upstream_behind": behind,
+        }))
+    }
+
+    pub(super) fn drift_behind(&self, state: &ChangeState) -> Option<usize> {
+        if state.is_closed() {
+            return None;
+        }
+        self.drift_by_target
+            .get(&state.target_branch)?
+            .get(&state.branch)
+            .copied()
+    }
+}
+
+pub(super) fn choice_is_stale(
+    state: &ChangeState,
+    age_days: i64,
+    drift: Option<usize>,
+    now: DateTime<Utc>,
+) -> bool {
+    !state.is_closed()
+        && (age_days >= 14
+            || drift.is_some_and(|d| d >= 10)
+            || state
+                .claim
+                .as_ref()
+                .is_some_and(|c| crate::state::claim_timing_at(c, now).stale))
 }
 
 #[derive(Default)]
@@ -164,12 +416,21 @@ fn series_rows(
         .into_iter()
         .map(|(plan, open, total, _, _, consumed_open)| {
             valid_series_file(&plan.file).map_or(Value::Null, |file| {
-                json!({
+                let mut obj = json!({
                     "file": file,
                     "open": open,
                     "open_with_consumed_source": consumed_open,
                     "total": total,
-                })
+                });
+                if open == 0 {
+                    let topic = journal::parse_artifact_name(file)
+                        .map(|(_, t, _)| t)
+                        .filter(|t| valid_slug(t))
+                        .unwrap_or_else(|| file.to_owned());
+                    obj["ready_to_retire"] = Value::Bool(true);
+                    obj["retire_hint"] = Value::String(format!("arc progress retire {topic}"));
+                }
+                obj
             })
         });
     if total_active > 0 {
@@ -177,6 +438,7 @@ fn series_rows(
     }
     // Retirement alone does not establish delivery. Count only standing items
     // with independent completion evidence, even in a retired series.
+    // Deduplicate by conclusion so one conclusion does not consume all 4 slots.
     let mut recent: Vec<_> = retired
         .iter()
         .filter_map(|plan| {
@@ -187,7 +449,29 @@ fn series_rows(
         .collect();
     recent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.file.cmp(&b.1.file)));
     if !recent.is_empty() {
-        let rows = recent.into_iter().take(4).map(|(_, plan, retirement)| {
+        let mut deduped: Vec<(&series::Series, Option<&str>, usize)> = Vec::new();
+        let mut by_conclusion: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, plan, retirement) in recent {
+            let conclusion = retirement
+                .by
+                .as_deref()
+                .and_then(valid_artifact_file)
+                .filter(|name| name.ends_with("-conclusion.md"));
+            if let Some(c) = conclusion {
+                if let Some(&pos) = by_conclusion.get(c) {
+                    deduped[pos].2 += 1;
+                    continue;
+                }
+                if deduped.len() == 4 {
+                    continue;
+                }
+                by_conclusion.insert(c, deduped.len());
+                deduped.push((plan, Some(c), 1));
+            } else if deduped.len() < 4 {
+                deduped.push((plan, None, 1));
+            }
+        }
+        let rows = deduped.into_iter().map(|(plan, conclusion, series_count)| {
             let Some(file) = valid_series_file(&plan.file) else {
                 return Value::Null;
             };
@@ -195,28 +479,36 @@ fn series_rows(
             for item in plan.items.iter().filter(|item| item.stands()) {
                 counts.observe(Some(item), states);
             }
-            let conclusion = retirement
-                .by
-                .as_deref()
-                .and_then(valid_artifact_file)
-                .filter(|name| name.ends_with("-conclusion.md"));
-            json!({
+            let mut obj = json!({
                 "file": file,
                 "total": counts.satisfied + counts.pending + counts.unknown,
                 "complete": counts.satisfied,
                 "unknown": counts.unknown,
                 "conclusion": conclusion
-            })
+            });
+            if series_count > 1 {
+                obj["series_count"] = json!(series_count);
+            }
+            obj
         });
         view.rows("recent_retirements", rows);
     }
     (total_active, change_series)
 }
 
+pub(super) struct PlanningCounts {
+    pub(super) open_items: usize,
+    pub(super) unconcluded_items: usize,
+    pub(super) open_questions: usize,
+    pub(super) active_lanes: usize,
+    pub(super) recent_session_ts: Option<DateTime<Utc>>,
+}
+
 /// Replay compact planning signals from in-memory local journal events only:
-/// open primary actionable items, unanswered questions, live lanes, and the
-/// most recent writing session. Never reads artifact bodies or walks workbenches.
-fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usize) {
+/// open primary actionable items, unanswered questions, live lanes, latest
+/// conclusion, and the most recent writing session. Never reads artifact
+/// bodies or walks workbenches.
+fn planning_signals(local: &Local, view: &mut View) -> PlanningCounts {
     struct SessionAcc<'a> {
         last_ts: Option<DateTime<Utc>>,
         last_idx: usize,
@@ -382,10 +674,11 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usi
         }
     }
 
-    // Track the newest local conclusion per exact topic so open plans sharing
-    // a topic with a newer conclusion are flagged without extra I/O.
+    // Track the newest local conclusion per exact topic (so open plans sharing
+    // a topic with a newer conclusion are flagged) and overall (for takeover).
     let mut latest_conclusion: BTreeMap<String, (Option<DateTime<Utc>>, usize, &str)> =
         BTreeMap::new();
+    let mut newest_conclusion: Option<(Option<DateTime<Utc>>, usize, &str)> = None;
     for &file in &notes {
         if relocated.contains(file) {
             continue;
@@ -413,9 +706,23 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usi
                 }
             })
             .or_insert(candidate);
+        if !archived.contains(file) && newest_conclusion.is_none_or(|best| candidate > best) {
+            newest_conclusion = Some(candidate);
+        }
+    }
+    if let Some((ts, _, file)) = newest_conclusion {
+        let mut obj = json!({
+            "file": file,
+            "show": format!("arc journal show {file}"),
+        });
+        if let Some(ts) = ts {
+            obj["timestamp"] = Value::String(ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        view.facts.insert("latest_conclusion", obj);
     }
 
-    // 1. Open actionable items (primary planning kinds, unconcluded and newest first, cap 6).
+    // 1. Open actionable items (unconsumed handoffs first, unconcluded ahead of
+    // concluded plans, newest first, cap 6).
     let mut open_items: Vec<OpenItemRow<'_>> = notes
         .into_iter()
         .filter(|file| {
@@ -456,6 +763,7 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usi
         a.concluded_by
             .is_some()
             .cmp(&b.concluded_by.is_some())
+            .then_with(|| (a.kind != "handoff").cmp(&(b.kind != "handoff")))
             .then_with(|| b.ts.cmp(&a.ts))
             .then_with(|| b.idx.cmp(&a.idx))
             .then_with(|| b.file.cmp(a.file))
@@ -548,6 +856,7 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usi
     }
 
     // 4. Most recent writing session from journal events (strictly typed, validated IDs).
+    let mut recent_session_ts = None;
     if let Some(((harness, session), acc)) = sessions.into_iter().max_by(|a, b| {
         a.1.last_ts
             .cmp(&b.1.last_ts)
@@ -556,12 +865,15 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usi
     }) {
         if valid_slug(harness) && valid_session_id(session) {
             if let Some(ts) = acc.last_ts {
+                recent_session_ts = Some(ts);
+                let ts_str = ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 view.facts.insert(
                     "recent_session",
                     json!({
                         "harness": harness,
                         "session": session,
-                        "last_activity": ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "last_journal_write": ts_str,
+                        "last_activity": ts_str,
                         "artifacts": acc.artifacts.len(),
                         "workbenches": acc.workbenches.len(),
                     }),
@@ -570,24 +882,184 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usi
         }
     }
 
-    (
-        open_items_count,
-        unconcluded_items_count,
-        open_questions_count,
-        active_lanes_count,
-    )
+    PlanningCounts {
+        open_items: open_items_count,
+        unconcluded_items: unconcluded_items_count,
+        open_questions: open_questions_count,
+        active_lanes: active_lanes_count,
+        recent_session_ts,
+    }
+}
+
+pub(super) fn active_memory_count(events: &[JournalEvent]) -> usize {
+    let consumed = journal::consumed_files(events);
+    let mut notes: BTreeSet<&str> = BTreeSet::new();
+    let mut transitions: Vec<&str> = Vec::new();
+    let mut published_transitions: BTreeSet<String> = BTreeSet::new();
+    let mut archived: BTreeSet<&str> = BTreeSet::new();
+    let mut relocated: BTreeSet<&str> = BTreeSet::new();
+    for event in events {
+        if !event.known() {
+            continue;
+        }
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        match event.event.as_str() {
+            "note" => {
+                notes.insert(file);
+            }
+            "transition" => {
+                transitions.push(file);
+            }
+            "archived" => {
+                archived.insert(file);
+            }
+            "unarchived" => {
+                archived.remove(file);
+            }
+            "relocated" => {
+                relocated.insert(file);
+            }
+            "storage-completed" => {
+                if let Ok(raw) = serde_json::to_value(event) {
+                    match raw.get("storage_operation").and_then(Value::as_str) {
+                        Some("archive") => {
+                            archived.insert(file);
+                        }
+                        Some("unarchive") => {
+                            archived.remove(file);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "consumed" => {
+                if let Ok(raw) = serde_json::to_value(event) {
+                    if raw.get("outcome").and_then(Value::as_str) == Some("superseded") {
+                        if let Some(target) = raw
+                            .get("note")
+                            .and_then(Value::as_str)
+                            .and_then(|n| n.strip_prefix("transitioned to "))
+                        {
+                            published_transitions.insert(target.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for file in transitions {
+        if published_transitions.contains(file) {
+            notes.insert(file);
+        }
+    }
+    notes
+        .into_iter()
+        .filter(|file| {
+            !consumed.contains(file)
+                && !archived.contains(file)
+                && !relocated.contains(file)
+                && journal::parse_artifact_name(file).is_some_and(|(_, _, kind)| kind == "memory")
+        })
+        .count()
+}
+
+fn active_fork_count(local: Option<&Local>, refs: Option<&RefSnapshot>) -> usize {
+    let mut active_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut all_marker_slugs: BTreeSet<String> = BTreeSet::new();
+    if let Some(local) = local {
+        let consumed = journal::consumed_files(&local.events);
+        let mut archived: BTreeSet<&str> = BTreeSet::new();
+        let mut relocated: BTreeSet<&str> = BTreeSet::new();
+        let mut notes: BTreeSet<&str> = BTreeSet::new();
+        for event in &local.events {
+            if !event.known() {
+                continue;
+            }
+            let Some(file) = event.file.as_deref() else {
+                continue;
+            };
+            match event.event.as_str() {
+                "note" => {
+                    notes.insert(file);
+                }
+                "archived" => {
+                    archived.insert(file);
+                }
+                "unarchived" => {
+                    archived.remove(file);
+                }
+                "relocated" => {
+                    relocated.insert(file);
+                }
+                "storage-completed" => {
+                    if let Ok(raw) = serde_json::to_value(event) {
+                        match raw.get("storage_operation").and_then(Value::as_str) {
+                            Some("archive") => {
+                                archived.insert(file);
+                            }
+                            Some("unarchive") => {
+                                archived.remove(file);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for file in notes {
+            if let Some((_, topic, kind)) = journal::parse_artifact_name(file) {
+                if kind == "plan" {
+                    if let Some(slug) = topic.strip_prefix("fork-") {
+                        all_marker_slugs.insert(slug.to_owned());
+                        if !consumed.contains(file)
+                            && !archived.contains(file)
+                            && !relocated.contains(file)
+                        {
+                            active_slugs.insert(slug.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(refs) = refs {
+        for branch in refs.branches.keys() {
+            if let Some(slug) = crate::commands::fork::fork_slug_of_branch(branch) {
+                if !all_marker_slugs.contains(&slug) || active_slugs.contains(&slug) {
+                    active_slugs.insert(slug);
+                }
+            }
+        }
+    }
+    active_slugs.len()
 }
 
 /// Replay open workbenches from recorded local journal events only, never
 /// walking workbench directories or exposing free-form purpose prose.
-fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
+/// Returns `(total_open, paired_rows)` where each pair is `(name_val, detail_opt)`
+/// so `workbenches` and `workbench_details` stay strictly 1:1 when capped.
+fn open_workbench_rows(local: &Local) -> (usize, Vec<(Value, Option<Value>)>) {
     struct Entry {
         name: String,
         open: bool,
         opened_idx: usize,
         last_act: Option<DateTime<Utc>>,
         last_idx: usize,
+        links: BTreeSet<String>,
     }
+    let collect_links = |raw: &Value, links: &mut BTreeSet<String>| {
+        for (prefix, field) in [("c:", "changes"), ("a:", "artifacts")] {
+            if let Some(arr) = raw.get(field).and_then(Value::as_array) {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    links.insert(format!("{prefix}{item}"));
+                }
+            }
+        }
+    };
     let mut entries: Vec<Entry> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, event) in local.events.iter().enumerate() {
@@ -616,6 +1088,8 @@ fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
             if at.contains_key(name) {
                 continue;
             }
+            let mut links = BTreeSet::new();
+            collect_links(&raw, &mut links);
             at.insert(name.to_owned(), entries.len());
             entries.push(Entry {
                 name: name.to_owned(),
@@ -623,6 +1097,7 @@ fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
                 opened_idx: idx,
                 last_act: event.timestamp(),
                 last_idx: idx,
+                links,
             });
             continue;
         }
@@ -632,6 +1107,9 @@ fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
         let entry = &mut entries[pos];
         if event.event == "workbench-closed" && entry.open {
             entry.open = false;
+        }
+        if event.event == "workbench-linked" {
+            collect_links(&raw, &mut entry.links);
         }
         entry.last_act = entry.last_act.max(event.timestamp());
         entry.last_idx = idx;
@@ -645,22 +1123,54 @@ fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
             .then_with(|| b.opened_idx.cmp(&a.opened_idx))
             .then_with(|| a.name.cmp(&b.name))
     });
-    let rows = open
+    let pairs = open
         .into_iter()
         .map(|entry| {
             if valid_slug(&entry.name) {
-                Value::String(entry.name)
+                let mut detail = json!({
+                    "name": entry.name,
+                    "links": entry.links.len(),
+                    "show": format!("arc journal workbench show {}", entry.name),
+                });
+                if let Some(ts) = entry.last_act {
+                    detail["last_activity"] =
+                        Value::String(ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                }
+                (Value::String(entry.name), Some(detail))
             } else {
-                Value::Null
+                (Value::Null, None)
             }
         })
         .collect();
-    (total_open, rows)
+    (total_open, pairs)
+}
+
+fn emit_workbenches(pairs: Vec<(Value, Option<Value>)>, view: &mut View) {
+    let mut shown_names = Vec::new();
+    let mut shown_details = Vec::new();
+    for (name_val, detail_opt) in pairs {
+        if name_val.is_null() || shown_names.len() == 12 {
+            *view.omitted.entry("workbenches").or_default() += 1;
+            view.incomplete = true;
+        } else {
+            shown_names.push(name_val);
+            if let Some(detail) = detail_opt {
+                shown_details.push(detail);
+            }
+        }
+    }
+    view.facts.insert("workbenches", Value::Array(shown_names));
+    if !shown_details.is_empty() {
+        view.facts
+            .insert("workbench_details", Value::Array(shown_details));
+    }
 }
 
 pub(super) fn exits(
     ctx: &Ctx,
     direct_dir: Option<PathBuf>,
+    refs: Option<&RefSnapshot>,
+    checkout_branch: Option<&str>,
     view: &mut View,
     states: &States,
 ) -> ExitsInfo {
@@ -684,35 +1194,107 @@ pub(super) fn exits(
         }
     };
     let mut info = ExitsInfo::default();
-    let (active_series, open_workbenches, open_items, open_questions, active_lanes) =
-        match (&local, view.journal) {
-            (Some(local), _) => {
-                let (series_count, change_series) = series_rows(local, states, view);
-                info.change_series = change_series;
-                let (workbench_count, workbench_rows) = open_workbench_rows(local);
-                if workbench_count > 0 {
-                    view.rows("workbenches", workbench_rows.into_iter());
-                }
-                let (items_count, unconcluded_items_count, questions_count, lanes_count) =
-                    planning_signals(local, view);
-                info.has_planning_context = series_count > 0
-                    || workbench_count > 0
-                    || unconcluded_items_count > 0
-                    || questions_count > 0
-                    || lanes_count > 0;
-                (
-                    Some(series_count),
-                    Some(workbench_count),
-                    Some(items_count),
-                    Some(questions_count),
-                    Some(lanes_count),
-                )
+    let (
+        active_series,
+        open_workbenches,
+        open_items,
+        open_questions,
+        active_lanes,
+        project_memories,
+        recent_session_ts,
+    ) = match (&local, view.journal) {
+        (Some(local), _) => {
+            let (series_count, change_series) = series_rows(local, states, view);
+            info.change_series = change_series;
+            let (workbench_count, workbench_pairs) = open_workbench_rows(local);
+            if workbench_count > 0 {
+                emit_workbenches(workbench_pairs, view);
             }
-            (None, "missing") => (Some(0), Some(0), Some(0), Some(0), Some(0)),
-            (None, _) => (None, None, None, None, None),
-        };
-    let open = states.values().filter(|state| !state.is_closed());
+            let planning = planning_signals(local, view);
+            let memories = active_memory_count(&local.events);
+            info.has_planning_context = series_count > 0
+                || workbench_count > 0
+                || planning.unconcluded_items > 0
+                || planning.open_questions > 0
+                || planning.active_lanes > 0;
+            (
+                Some(series_count),
+                Some(workbench_count),
+                Some(planning.open_items),
+                Some(planning.open_questions),
+                Some(planning.active_lanes),
+                Some(memories),
+                planning.recent_session_ts,
+            )
+        }
+        (None, "missing") => (Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), None),
+        (None, _) => (None, None, None, None, None, None, None),
+    };
+    let global_memories = config::global_journal_dir()
+        .and_then(Local::read)
+        .ok()
+        .map(|opt| opt.map_or(0, |g| active_memory_count(&g.events)));
     let now = Utc::now();
+    let open = states.values().filter(|state| !state.is_closed());
+    let review_debt = states.values().filter(|s| s.debt_outstanding()).count();
+    let review_debt_high = states
+        .values()
+        .filter(|s| {
+            s.debt_outstanding()
+                && s.debt.as_ref().is_some_and(|d| {
+                    matches!(
+                        d.importance.rank,
+                        DebtImportance::Critical | DebtImportance::High
+                    )
+                })
+        })
+        .count();
+    let deferred_findings: usize = states
+        .values()
+        .map(|s| {
+            s.findings
+                .values()
+                .chain(s.audit_findings.values())
+                .filter(|f| f.current_deferral().is_some())
+                .count()
+        })
+        .sum();
+    // Read configured intake count only; never execute operator intake commands.
+    let intake_count = config::load().map(|cfg| cfg.intake.len()).unwrap_or(0);
+    let forks_count = active_fork_count(local.as_ref(), refs);
+    let day_ago = now - chrono::Duration::hours(24);
+    let week_ago = now - chrono::Duration::days(7);
+    let landing_cutoff = recent_session_ts
+        .map(|ts| ts.max(week_ago).min(day_ago))
+        .unwrap_or(day_ago);
+    let mut landed: Vec<_> = states
+        .values()
+        .filter_map(|s| {
+            let c = s.closure.as_ref()?;
+            (c.outcome == Closure::Integrated
+                && c.created_at >= landing_cutoff
+                && ids::validate_id_component(&s.change_id).is_ok())
+            .then_some((c.created_at, s.change_id.as_str()))
+        })
+        .collect();
+    landed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let recent_landings_count = landed.len();
+    if recent_landings_count > 0 {
+        view.rows_capped(
+            "recent_landings",
+            6,
+            landed
+                .into_iter()
+                .map(|(_, id)| Value::String(id.to_owned())),
+        );
+    }
+    if let Some(refs) = refs {
+        if let Some(repo) =
+            refs.repo_upstream_state(view.default_branch.as_deref(), checkout_branch)
+        {
+            view.facts.insert("repo", repo);
+        }
+    }
     view.facts.insert(
         "exits",
         json!({
@@ -726,15 +1308,64 @@ pub(super) fn exits(
             "open_items": open_items,
             "open_questions": open_questions,
             "active_lanes": active_lanes,
+            "project_memories": project_memories,
+            "global_memories": global_memories,
+            "review_debt": review_debt,
+            "review_debt_high": review_debt_high,
+            "deferred_findings": deferred_findings,
+            "intake": intake_count,
+            "forks": forks_count,
+            "recent_landings": recent_landings_count,
             "progress": "progress",
             "coordinate": "coordinate",
             "workbenches": "journal workbench list",
             "lanes": "journal lane list",
             "questions": "journal questions",
             "artifacts": "journal open",
+            "memories": "journal list --kind memory --active",
+            "operator_memories": "journal --global list --kind memory --active",
+            "debt": "list --debt",
+            "deferrals": "catchup",
+            "intakes": "catchup",
+            "fork_list": "fork list",
         }),
     );
     info
+}
+
+#[cfg(test)]
+pub(super) fn test_series_rows(
+    events: Vec<JournalEvent>,
+    states: &States,
+    view: &mut View,
+    now: DateTime<Utc>,
+) -> (usize, BTreeMap<String, String>) {
+    let local = Local::from_events(events, now);
+    series_rows(&local, states, view)
+}
+
+#[cfg(test)]
+pub(super) fn test_planning_signals(
+    events: Vec<JournalEvent>,
+    view: &mut View,
+    now: DateTime<Utc>,
+) -> PlanningCounts {
+    let local = Local::from_events(events, now);
+    planning_signals(&local, view)
+}
+
+#[cfg(test)]
+pub(super) fn test_emit_workbenches(
+    events: Vec<JournalEvent>,
+    view: &mut View,
+    now: DateTime<Utc>,
+) -> usize {
+    let local = Local::from_events(events, now);
+    let (count, pairs) = open_workbench_rows(&local);
+    if count > 0 {
+        emit_workbenches(pairs, view);
+    }
+    count
 }
 
 struct Local {
@@ -750,6 +1381,15 @@ impl Local {
             events,
             now: Utc::now(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_events(events: Vec<JournalEvent>, now: DateTime<Utc>) -> Self {
+        Self {
+            dir: PathBuf::from("/nonexistent-startup-test-journal"),
+            events,
+            now,
+        }
     }
 
     fn file<'a>(&self, reference: &'a str) -> Option<&'a str> {
@@ -1011,21 +1651,214 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
     links.finish(Some(&local), store.as_ref(), &states, view);
 }
 
+pub(super) fn collect_child_changes(
+    refs: &RefSnapshot,
+    states: &States,
+    parent: &ChangeState,
+    now: DateTime<Utc>,
+) -> Vec<Value> {
+    let mut children: Vec<&ChangeState> = states
+        .values()
+        .filter(|s| {
+            !s.is_closed()
+                && s.change_id != parent.change_id
+                && s.target_branch == parent.branch
+                && ids::validate_id_component(&s.change_id).is_ok()
+        })
+        .collect();
+    children.sort_by(|a, b| {
+        super::latest_activity(b)
+            .cmp(&super::latest_activity(a))
+            .then_with(|| a.change_id.cmp(&b.change_id))
+    });
+    children
+        .into_iter()
+        .map(|child| {
+            let age_days = (now - child.opened_at).num_days().max(0);
+            let drift = refs.drift_behind(child);
+            let stale = choice_is_stale(child, age_days, drift, now);
+            json!({
+                "change_id": child.change_id,
+                "stage": super::choice_stage(child),
+                "has_patchset": child.latest_patchset().is_some(),
+                "age_days": age_days,
+                "drift": drift,
+                "stale": stale,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn collect_unconsumed_handoffs(
+    events: &[JournalEvent],
+    repository_id: &str,
+    change_id: &str,
+    caller_harness: Option<&str>,
+    caller_session: Option<&str>,
+) -> Vec<Value> {
+    fn valid_caller(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty() && !crate::coordinate::is_placeholder(v))
+    }
+    let caller_pair = valid_caller(caller_harness).zip(valid_caller(caller_session));
+    let handoffs = journal::handoffs::Index::new(events, repository_id);
+    let consumed = journal::consumed_files(events);
+    let mut archived: BTreeSet<&str> = BTreeSet::new();
+    let mut relocated: BTreeSet<&str> = BTreeSet::new();
+    for event in events {
+        if !event.known() {
+            continue;
+        }
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        match event.event.as_str() {
+            "archived" => {
+                archived.insert(file);
+            }
+            "unarchived" => {
+                archived.remove(file);
+            }
+            "relocated" => {
+                relocated.insert(file);
+            }
+            "storage-completed" => {
+                if let Ok(raw) = serde_json::to_value(event) {
+                    match raw.get("storage_operation").and_then(Value::as_str) {
+                        Some("archive") => {
+                            archived.insert(file);
+                        }
+                        Some("unarchive") => {
+                            archived.remove(file);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    struct HandoffMatch {
+        ts: Option<DateTime<Utc>>,
+        idx: usize,
+        by_change: bool,
+        by_session: bool,
+    }
+    let mut matched: BTreeMap<&str, HandoffMatch> = BTreeMap::new();
+    for (idx, event) in events.iter().enumerate() {
+        if !event.known() || event.event != "note" {
+            continue;
+        }
+        let Some(file) = event.file.as_deref().and_then(valid_artifact_file) else {
+            continue;
+        };
+        if consumed.contains(file)
+            || archived.contains(file)
+            || relocated.contains(file)
+            || series::bare_artifact_kind(file).as_deref() != Some("handoff")
+        {
+            continue;
+        }
+        let by_change = handoffs.subject(file) == Some(change_id);
+        let by_session = caller_pair
+            .is_some_and(|(h, s)| event.harness() == Some(h) && event.session() == Some(s));
+        if !by_change && !by_session {
+            continue;
+        }
+        let ts = event.timestamp();
+        matched
+            .entry(file)
+            .and_modify(|acc| {
+                acc.ts = acc.ts.max(ts);
+                acc.idx = acc.idx.max(idx);
+                acc.by_change |= by_change;
+                acc.by_session |= by_session;
+            })
+            .or_insert(HandoffMatch {
+                ts,
+                idx,
+                by_change,
+                by_session,
+            });
+    }
+    let mut rows: Vec<_> = matched.into_iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.ts
+            .cmp(&a.1.ts)
+            .then_with(|| b.1.idx.cmp(&a.1.idx))
+            .then_with(|| b.0.cmp(a.0))
+    });
+    rows.into_iter()
+        .map(|(file, acc)| {
+            let match_kind = match (acc.by_change, acc.by_session) {
+                (true, true) => "change+session",
+                (true, false) => "change",
+                (false, true) => "session",
+                (false, false) => "none",
+            };
+            let mut obj = json!({
+                "file": file,
+                "match": match_kind,
+                "show": format!("arc journal show {file}"),
+            });
+            if let Some(ts) = acc.ts {
+                obj["timestamp"] =
+                    Value::String(ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            }
+            obj
+        })
+        .collect()
+}
+
 pub(super) fn change(
     ctx: &Ctx,
     store: &Store,
     states: &States,
     state: &ChangeState,
+    checkout_branch: Option<&str>,
+    is_primary: bool,
     view: &mut View,
 ) {
     let mut links = Links::default();
     links.changes.insert(state.change_id.clone());
+    let has_children = states.values().any(|s| {
+        !s.is_closed()
+            && s.change_id != state.change_id
+            && s.target_branch == state.branch
+            && ids::validate_id_component(&s.change_id).is_ok()
+    });
+    let needed: Vec<&str> = if has_children {
+        vec![state.branch.as_str()]
+    } else {
+        Vec::new()
+    };
+    let refs = RefSnapshot::read(&ctx.cwd, &needed);
+    let default_branch = refs.default_branch(states, checkout_branch, is_primary);
+    if let Some(repo) = refs.repo_upstream_state(default_branch.as_deref(), checkout_branch) {
+        view.facts.insert("repo", repo);
+    }
+    if has_children {
+        let child_rows = collect_child_changes(&refs, states, state, Utc::now());
+        if !child_rows.is_empty() {
+            view.rows_capped("child_changes", 12, child_rows.into_iter());
+        }
+    }
     let local = match journal::resolve_dir(&ctx.cwd).and_then(Local::read) {
         Ok(Some(local)) => {
             let handoffs = journal::handoffs::Index::new(&local.events, &store.repository_id);
             let head = view.facts.get("head").and_then(Value::as_str);
             if let Some(link) = handoffs.latest(&local.dir, &state.change_id, head) {
                 show_handoff(view, link);
+            }
+            let unconsumed = collect_unconsumed_handoffs(
+                &local.events,
+                &store.repository_id,
+                &state.change_id,
+                ctx.harness.as_deref(),
+                ctx.session.as_deref(),
+            );
+            if !unconsumed.is_empty() {
+                view.rows_capped("unconsumed_handoffs", 6, unconsumed.into_iter());
             }
             links.provenance(&local, state, view);
             links.items(&local, states, None, Some(&state.change_id), view);

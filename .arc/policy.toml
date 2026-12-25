@@ -393,6 +393,7 @@ acknowledged_safe = [
   "src/explain.rs",
   "src/guide.rs",
   "src/guide/index.rs",
+  "src/guide/topics/*.md",
   # Projects journal pins into labelled guide text; writes no state and grants
   # no workflow authority.
   "src/journal/guide_topics.rs",

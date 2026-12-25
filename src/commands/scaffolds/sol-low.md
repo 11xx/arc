@@ -82,7 +82,7 @@ The absence of declared probes means "no probe contract was recorded", never
 
 ## Execution contract (clear-spec delegated slice)
 
-- Work only in this change's worktree. `git rebase master` first — earlier
+- Work only in this change's worktree. `git rebase <target>` first: earlier
   chain members land ahead of you, so the base is stale by design. Rebase
   before the brief is recorded where you can; a baseline is only as good as
   the base it was measured at.
@@ -94,8 +94,8 @@ The absence of declared probes means "no probe contract was recorded", never
   deliverables force (a new field or variant) is inside the ceiling; `serde`
   fills a missing field on deserialize and never fills a Rust literal.
   If a named file, symbol, or assumption is missing or wrong, run
-  `arc stage <change> blocked-on --note "<what>"`, `arc release-claim`, and
-  stop — do not work around it.
+  `arc stage <change> blocked-on --note "<what>"`, `arc claim <change> --release`,
+  and stop: do not work around it.
 - If a probe fails for what looks like a defect in the probe rather than the
   implementation, stop and request a new brief — never edit a probe to make it
   pass. If it cannot be run at all, attest it as above and say why; if you

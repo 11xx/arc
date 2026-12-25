@@ -1,140 +1,539 @@
-//! Index the compiled guide by semantic section and topic family.
+//! Index the compiled guide by semantic topic and topic family.
 
-use super::{GUIDE_TOPICS, IDENTITY_OPTIONS, JOURNAL_RESOLUTION};
+use std::borrow::Cow;
 
-struct Section {
+struct TopicSpec {
     name: &'static str,
     family: &'static str,
     title: &'static str,
-    start: &'static str,
+    text: &'static str,
 }
 
-#[cfg(test)]
-pub(super) const SECTION_COUNT: usize = SECTIONS.len();
-
-const SECTIONS: &[Section] = &[
-    Section { name: "overview", family: "overview", title: "Arc and Git ownership", start: "arc — persistent context and guarded workflow state over plain Git for agentic coding arcs." },
-    Section { name: "identity-basics", family: "identity", title: "Attribution and model evidence", start: "SAY WHO YOU ARE (before the first write)" },
-    Section { name: "identity-events", family: "identity", title: "Event ordering, cursors and read-only commands", start: "  Local change, repository and replica IDs are totally ordered by issuance" },
-    Section { name: "identity-sessions", family: "identity", title: "Harness and session detection", start: "  Claude Code's Remote Control supplies `CLAUDE_CODE_BRIDGE_SESSION_ID` to" },
-    Section { name: "workspace", family: "workspace", title: "Workspace orientation", start: "FROM A WORKSPACE ROOT (outside a project)" },
-    Section { name: "orient", family: "orient", title: "Project orientation, onboarding and plans", start: "ORIENT INSIDE A PROJECT (start here, in this order)" },
-    Section { name: "journal-lookup", family: "journal", title: "Artifact lookup, archival and project queues", start: "  Shelve a discussion with journal archive FILE --unresolved --note REASON." },
-    Section { name: "sandbox", family: "sandbox", title: "Destructive rehearsals", start: "SANDBOX (rehearse something destructive)" },
-    Section { name: "questions", family: "questions", title: "Discussions, questions and decisions", start: "SETTLE A QUESTION (before it is work)" },
-    Section { name: "change-commands", family: "change", title: "Change lifecycle commands", start: "RUN A CHANGE" },
-    Section { name: "change-bundles", family: "change", title: "History export, objects and custody", start: "  Change history checksums hash compact JSON with recursively sorted object" },
-    Section { name: "change-gates", family: "change", title: "Gate execution and atomic review input", start: "  A gate runs where its change lives, under `arc guide gate-confinement`." },
-    Section { name: "probes", family: "probes", title: "Acceptance probes and brief bases", start: "  Each acceptance probe declared on the patchset's brief blocks readiness" },
-    Section { name: "change-integration", family: "change", title: "Replay, integration shapes and shipped evidence", start: "  `snapshot` and `land` refuse a patchset containing a commit whose raw" },
-    Section { name: "change-landing", family: "change", title: "Landings and must-land-together relations", start: "  Some changes must reach their target together or not at all. `arc metadata" },
-    Section { name: "cleanup", family: "cleanup", title: "Integration cleanup and retained checkouts", start: "  `integration.cleanup` governs branch and worktree cleanup after integration" },
-    Section { name: "change-finalization", family: "change", title: "Retention, checkouts and release copy", start: "  Integration prints the integrated revision and closure event before" },
-    Section { name: "delivery", family: "delivery", title: "Preparing delivered changes", start: "PREPARE A DELIVERED CHANGE" },
-    Section { name: "replicas", family: "replicas", title: "Replica pairing, authority and publication", start: "PAIR REPLICA STORES" },
-    Section { name: "journal-records", family: "journal", title: "Keeping facts during work", start: "KEEP WHAT THE WORK DISCOVERS (mid-change, before it is lost)" },
-    Section { name: "journal-references", family: "journal", title: "Pinned references, living documents and published pages", start: "STANDING REFERENCES (what a project keeps coming back to)" },
-    Section { name: "journal-workbenches", family: "journal", title: "Workbenches for working material", start: "WORKBENCHES (working material in the journal)" },
-    Section { name: "ending", family: "ending", title: "Session endings and global memory", start: "END A SESSION (what the next one reads)" },
-    Section { name: "profiles", family: "profiles", title: "Change profiles", start: "PROFILES (--profile, default local)" },
-    Section { name: "forge-delivery", family: "forge", title: "Forge identity, delivery and disclosure", start: "FORGE" },
-    Section { name: "forge-observations", family: "forge", title: "Observations, custody and evidence origins", start: "  forge observe CHANGE --file frontier.json [--json] admits an adapter's" },
-    Section { name: "debt-review", family: "debt", title: "Review authority, independence and policy", start: "REVIEW COVERAGE AND DEBT" },
-    Section { name: "debt-obligations", family: "debt", title: "Debt declarations, coverage and corroboration", start: "  A debt is declared with `arc debt <change> --reason <why>`, or at the merge" },
-    Section { name: "debt-recovery", family: "debt", title: "Owed work, audits and findings after integration", start: "  Coming back to owed work:" },
-    Section { name: "debt-clearance", family: "debt", title: "Dated ladder capability and clearance", start: "REVIEW CLEARANCE" },
-    Section { name: "repair", family: "repair", title: "Finding repair and bounded rounds", start: "REVIEW AND REPAIR" },
-    Section { name: "contributions", family: "contributions", title: "Contribution roles and canonical Git trailers", start: "CONTRIBUTION TRAILERS" },
-    Section { name: "rewrites-operations", family: "rewrites", title: "Signing, trailer edits and tags", start: "HISTORY REWRITES" },
-    Section { name: "rewrites-evidence", family: "rewrites", title: "Recorded revisions and atomic rewrite maps", start: "  A commit that any recorded verdict or audit read, that a patchset recorded" },
-    Section { name: "history", family: "history", title: "The history model", start: "THE HISTORY MODEL" },
-    Section { name: "candidates", family: "candidates", title: "Registration, received evidence, selection and promotion", start: "CANDIDATES" },
-    Section { name: "context", family: "context", title: "Reads, declarations and provenance", start: "CONTEXT" },
-    Section { name: "rules-claims", family: "rules", title: "Concurrent claims, lanes and recovery", start: "RULES THAT CHANGE WHAT YOU DO" },
-    Section { name: "rules-evidence", family: "rules", title: "Trees, attribution and acceptance evidence", start: "  - Gate evidence binds to a tree, not to a commit. A change sitting behind" },
-    Section { name: "rules-journal", family: "rules", title: "Journal ownership, events and spool safety", start: "  - The journal lives outside the repo, so worktrees stay clean. Cross-session" },
-    Section { name: "rules-runs", family: "rules", title: "Dispatches, executor bindings and native children", start: "  - `arc run dispatch` names exactly one subject: `--change <id>`, `--fork" },
-    Section { name: "cost-measurement", family: "cost", title: "Selection, measurement and pricing", start: "  - `arc run cost show <change|journal-file>... [--json]` reports what the executor" },
-    Section { name: "cost-accounting", family: "cost", title: "Counters, coverage and accounting bases", start: "    A harness's native counters add only within that harness: a raw input sum across" },
-    Section { name: "cost-spans", family: "cost", title: "Session spans, allocation and estimates", start: "    A recording beginning before its session's first dispatch has" },
-    Section { name: "cost-identity", family: "cost", title: "Lineage, participants, liveness and child families", start: "    Lineage relatives are plain session ids. A non-id reference makes" },
-    Section { name: "cost-selection", family: "cost", title: "Range and footprint selection", start: "  - `arc run cost show` selects the union of its positional targets, change ids" },
-    Section { name: "cost-retention", family: "cost", title: "Retained usage facts", start: "  - `arc run cost retain <change|journal-file>` keeps, per bound or participating" },
-    Section { name: "cost-commits", family: "cost", title: "Commit accounting and Git notes", start: "  - `arc run cost show --commit <rev> [--json]` answers for a commit, which has" },
-    Section { name: "cost-evidence", family: "cost", title: "Portable attribution evidence", start: "  - `arc run cost evidence <change|journal-file>... | --all` writes the evidence" },
-    Section { name: "rules-rounds", family: "rules", title: "Round endings and execution roles", start: "  - A bounded round records what it deliberately left, so the next round" },
-    Section { name: "exit-codes", family: "exit-codes", title: "Exit codes and blocker precedence", start: "EXIT CODES" },
-    Section { name: "files", family: "files", title: "Configuration, build storage and retention", start: "FILES" },
-    Section { name: "gates", family: "gates", title: "Gate declarations and selection", start: "GATES" },
-    Section { name: "gate-confinement", family: "gates", title: "Kernel-enforced project writable roots", start: "GATE CONFINEMENT" },
-    Section { name: "gate-costs", family: "gates", title: "Cost diagnosis, levers and check timings", start: "GATE COSTS" },
-    Section { name: "gate-rounds", family: "gates", title: "Gate rules and the method of a round", start: "GATE ROUNDS" },
-    Section { name: "gates-together", family: "gates-together", title: "Measured concurrent batches and host-local acceptance", start: "GATES TOGETHER" },
-    Section { name: "gate-raises", family: "gates", title: "Budget raises and trusted growth counting", start: "GATE RAISES" },
-    Section { name: "base-passes", family: "base-passes", title: "Project adoption, baseline proofs and publication audits", start: "BASE PASSES" },
-    Section { name: "slots", family: "slots", title: "Leased fixed-path checkouts kept across changes", start: "SLOTS" },
-    Section { name: "progress", family: "progress", title: "Where a series of work stands, read on request", start: "PROGRESS" },
-    Section { name: "settlement", family: "progress", title: "Intent and gaps in a named series or milestone", start: "SETTLEMENT" },
-    Section { name: "milestones", family: "milestones", title: "Tracks, waves, readiness and deferral above progress series", start: "MILESTONES" },
-    Section { name: "bounded-plans", family: "milestones", title: "Bounded multi-slice plans across series, milestones, briefs and proofs", start: "BOUNDED PLANS" },
-    Section { name: "schemas", family: "schemas", title: "Versioned surfaces", start: "SCHEMAS" },
-    Section { name: "boundaries", family: "boundaries", title: "Authority and effect boundaries", start: "WHAT ARC WILL NOT DO" },
-];
-
-pub(super) struct Topic<'a> {
-    pub(super) name: &'static str,
-    pub(super) family: &'static str,
-    pub(super) title: &'static str,
-    pub(super) text: &'a str,
-}
-
-pub(super) fn topics(text: &str) -> Vec<Topic<'_>> {
-    let offsets: Vec<_> = SECTIONS
-        .iter()
-        .map(|section| {
-            text.lines()
-                .scan(0, |offset, line| {
-                    let at = *offset;
-                    *offset += line.len() + 1;
-                    Some((at, line))
-                })
-                .find(|(_, line)| *line == section.start)
-                .expect("compiled semantic section exists")
-                .0
-        })
-        .collect();
-    let mut topics: Vec<_> = SECTIONS
-        .iter()
-        .enumerate()
-        .map(|(i, section)| Topic {
-            name: section.name,
-            family: section.family,
-            title: section.title,
-            text: &text[offsets[i]..*offsets.get(i + 1).unwrap_or(&text.len())],
-        })
-        .collect();
-    topics.push(Topic {
+const TOPICS: &[TopicSpec] = &[
+    TopicSpec {
+        name: "overview",
+        family: "overview",
+        title: "Arc and Git ownership",
+        text: include_str!("topics/overview.md"),
+    },
+    TopicSpec {
+        name: "identity-basics",
+        family: "identity",
+        title: "Attribution and model evidence",
+        text: include_str!("topics/identity-basics.md"),
+    },
+    TopicSpec {
+        name: "identity-events",
+        family: "identity",
+        title: "Event ordering, cursors and read-only commands",
+        text: include_str!("topics/identity-events.md"),
+    },
+    TopicSpec {
+        name: "identity-sessions",
+        family: "identity",
+        title: "Harness and session detection",
+        text: include_str!("topics/identity-sessions.md"),
+    },
+    TopicSpec {
+        name: "workspace",
+        family: "workspace",
+        title: "Workspace orientation",
+        text: include_str!("topics/workspace.md"),
+    },
+    TopicSpec {
+        name: "orient",
+        family: "orient",
+        title: "Project orientation, onboarding and plans",
+        text: include_str!("topics/orient.md"),
+    },
+    TopicSpec {
+        name: "orient-delta",
+        family: "orient",
+        title: "Subject-only startup and private delta comparisons",
+        text: include_str!("topics/orient-delta.md"),
+    },
+    TopicSpec {
+        name: "journal-lookup",
+        family: "journal",
+        title: "Artifact lookup, archival and lifecycle",
+        text: include_str!("topics/journal-lookup.md"),
+    },
+    TopicSpec {
+        name: "journal-queues",
+        family: "journal",
+        title: "Project queues, explain and stats",
+        text: include_str!("topics/journal-queues.md"),
+    },
+    TopicSpec {
+        name: "sandbox",
+        family: "sandbox",
+        title: "Destructive rehearsals",
+        text: include_str!("topics/sandbox.md"),
+    },
+    TopicSpec {
+        name: "questions",
+        family: "questions",
+        title: "Discussions, questions and decisions",
+        text: include_str!("topics/questions.md"),
+    },
+    TopicSpec {
+        name: "journal-sources",
+        family: "journal",
+        title: "Journal recording and intake sources",
+        text: include_str!("topics/journal-sources.md"),
+    },
+    TopicSpec {
+        name: "change-commands",
+        family: "change",
+        title: "Change lifecycle commands",
+        text: include_str!("topics/change-commands.md"),
+    },
+    TopicSpec {
+        name: "change-bundles",
+        family: "change",
+        title: "History export, objects and custody",
+        text: include_str!("topics/change-bundles.md"),
+    },
+    TopicSpec {
+        name: "change-gates",
+        family: "change",
+        title: "Gate execution and atomic review input",
+        text: include_str!("topics/change-gates.md"),
+    },
+    TopicSpec {
+        name: "probes",
+        family: "probes",
+        title: "Acceptance probes and brief bases",
+        text: include_str!("topics/probes.md"),
+    },
+    TopicSpec {
+        name: "change-integration",
+        family: "change",
+        title: "Replay, integration shapes and shipped evidence",
+        text: include_str!("topics/change-integration.md"),
+    },
+    TopicSpec {
+        name: "change-replay",
+        family: "change",
+        title: "Asserted integration and closed-change evidence",
+        text: include_str!("topics/change-replay.md"),
+    },
+    TopicSpec {
+        name: "change-landing",
+        family: "change",
+        title: "Landings and must-land-together relations",
+        text: include_str!("topics/change-landing.md"),
+    },
+    TopicSpec {
+        name: "change-landing-cross-repo",
+        family: "change",
+        title: "Cross-repository landings and correspondence",
+        text: include_str!("topics/change-landing-cross-repo.md"),
+    },
+    TopicSpec {
+        name: "cleanup",
+        family: "cleanup",
+        title: "Integration cleanup and retained checkouts",
+        text: include_str!("topics/cleanup.md"),
+    },
+    TopicSpec {
+        name: "change-finalization",
+        family: "change",
+        title: "Retention, checkouts and release copy",
+        text: include_str!("topics/change-finalization.md"),
+    },
+    TopicSpec {
+        name: "delivery",
+        family: "delivery",
+        title: "Preparing delivered changes",
+        text: include_str!("topics/delivery.md"),
+    },
+    TopicSpec {
+        name: "replicas",
+        family: "replicas",
+        title: "Replica pairing, authority and publication",
+        text: include_str!("topics/replicas.md"),
+    },
+    TopicSpec {
+        name: "replica-provisional",
+        family: "replicas",
+        title: "Provisional preparation and settlement",
+        text: include_str!("topics/replica-provisional.md"),
+    },
+    TopicSpec {
+        name: "journal-exchange",
+        family: "journal",
+        title: "Journal artifact bundles and exchange",
+        text: include_str!("topics/journal-exchange.md"),
+    },
+    TopicSpec {
+        name: "journal-records",
+        family: "journal",
+        title: "Keeping facts during work",
+        text: include_str!("topics/journal-records.md"),
+    },
+    TopicSpec {
+        name: "journal-references",
+        family: "journal",
+        title: "Pinned references, living documents and published pages",
+        text: include_str!("topics/journal-references.md"),
+    },
+    TopicSpec {
+        name: "journal-workbenches",
+        family: "journal",
+        title: "Workbenches for working material",
+        text: include_str!("topics/journal-workbenches.md"),
+    },
+    TopicSpec {
+        name: "ending",
+        family: "ending",
+        title: "Session endings and global memory",
+        text: include_str!("topics/ending.md"),
+    },
+    TopicSpec {
+        name: "profiles",
+        family: "profiles",
+        title: "Change profiles",
+        text: include_str!("topics/profiles.md"),
+    },
+    TopicSpec {
+        name: "forge-delivery",
+        family: "forge",
+        title: "Forge identity, delivery and disclosure",
+        text: include_str!("topics/forge-delivery.md"),
+    },
+    TopicSpec {
+        name: "forge-observations",
+        family: "forge",
+        title: "Observations, custody and evidence origins",
+        text: include_str!("topics/forge-observations.md"),
+    },
+    TopicSpec {
+        name: "debt-review",
+        family: "debt",
+        title: "Review authority, independence and policy",
+        text: include_str!("topics/debt-review.md"),
+    },
+    TopicSpec {
+        name: "debt-policy",
+        family: "debt",
+        title: "Danger paths, policy layering and receiver authority",
+        text: include_str!("topics/debt-policy.md"),
+    },
+    TopicSpec {
+        name: "debt-obligations",
+        family: "debt",
+        title: "Debt declarations, coverage and corroboration",
+        text: include_str!("topics/debt-obligations.md"),
+    },
+    TopicSpec {
+        name: "debt-recovery",
+        family: "debt",
+        title: "Owed work, audits and findings after integration",
+        text: include_str!("topics/debt-recovery.md"),
+    },
+    TopicSpec {
+        name: "debt-clearance",
+        family: "debt",
+        title: "Dated ladder capability and clearance",
+        text: include_str!("topics/debt-clearance.md"),
+    },
+    TopicSpec {
+        name: "repair",
+        family: "repair",
+        title: "Finding repair and bounded rounds",
+        text: include_str!("topics/repair.md"),
+    },
+    TopicSpec {
+        name: "repair-receipts",
+        family: "repair",
+        title: "Scope drift, identical replay, external refusals and receipts",
+        text: include_str!("topics/repair-receipts.md"),
+    },
+    TopicSpec {
+        name: "contributions",
+        family: "contributions",
+        title: "Contribution roles and canonical Git trailers",
+        text: include_str!("topics/contributions.md"),
+    },
+    TopicSpec {
+        name: "rewrites-operations",
+        family: "rewrites",
+        title: "Signing, trailer edits and tags",
+        text: include_str!("topics/rewrites-operations.md"),
+    },
+    TopicSpec {
+        name: "rewrites-evidence",
+        family: "rewrites",
+        title: "Recorded revisions and atomic rewrite maps",
+        text: include_str!("topics/rewrites-evidence.md"),
+    },
+    TopicSpec {
+        name: "history",
+        family: "history",
+        title: "The history model",
+        text: include_str!("topics/history.md"),
+    },
+    TopicSpec {
+        name: "candidates",
+        family: "candidates",
+        title: "Registration, received evidence, selection and promotion",
+        text: include_str!("topics/candidates.md"),
+    },
+    TopicSpec {
+        name: "context",
+        family: "context",
+        title: "Reads, declarations and provenance",
+        text: include_str!("topics/context.md"),
+    },
+    TopicSpec {
+        name: "rules-claims",
+        family: "rules",
+        title: "Concurrent claims, lanes and recovery",
+        text: include_str!("topics/rules-claims.md"),
+    },
+    TopicSpec {
+        name: "rules-evidence",
+        family: "rules",
+        title: "Trees, attribution and acceptance evidence",
+        text: include_str!("topics/rules-evidence.md"),
+    },
+    TopicSpec {
+        name: "rules-journal",
+        family: "rules",
+        title: "Journal ownership, events and spool safety",
+        text: include_str!("topics/rules-journal.md"),
+    },
+    TopicSpec {
+        name: "rules-runs",
+        family: "rules",
+        title: "Dispatches, executor bindings and native children",
+        text: include_str!("topics/rules-runs.md"),
+    },
+    TopicSpec {
+        name: "cost-measurement",
+        family: "cost",
+        title: "Selection, measurement and pricing",
+        text: include_str!("topics/cost-measurement.md"),
+    },
+    TopicSpec {
+        name: "cost-accounting",
+        family: "cost",
+        title: "Counters, coverage and accounting bases",
+        text: include_str!("topics/cost-accounting.md"),
+    },
+    TopicSpec {
+        name: "cost-spans",
+        family: "cost",
+        title: "Session spans, allocation and estimates",
+        text: include_str!("topics/cost-spans.md"),
+    },
+    TopicSpec {
+        name: "cost-identity",
+        family: "cost",
+        title: "Lineage, participants, liveness and child families",
+        text: include_str!("topics/cost-identity.md"),
+    },
+    TopicSpec {
+        name: "cost-selection",
+        family: "cost",
+        title: "Range and footprint selection",
+        text: include_str!("topics/cost-selection.md"),
+    },
+    TopicSpec {
+        name: "cost-retention",
+        family: "cost",
+        title: "Retained usage facts",
+        text: include_str!("topics/cost-retention.md"),
+    },
+    TopicSpec {
+        name: "cost-commits",
+        family: "cost",
+        title: "Commit accounting and Git notes",
+        text: include_str!("topics/cost-commits.md"),
+    },
+    TopicSpec {
+        name: "cost-evidence",
+        family: "cost",
+        title: "Portable attribution evidence",
+        text: include_str!("topics/cost-evidence.md"),
+    },
+    TopicSpec {
+        name: "rules-rounds",
+        family: "rules",
+        title: "Round endings and execution roles",
+        text: include_str!("topics/rules-rounds.md"),
+    },
+    TopicSpec {
+        name: "exit-codes",
+        family: "exit-codes",
+        title: "Exit codes and blocker precedence",
+        text: include_str!("topics/exit-codes.md"),
+    },
+    TopicSpec {
+        name: "files",
+        family: "files",
+        title: "Configuration, build storage and retention",
+        text: include_str!("topics/files.md"),
+    },
+    TopicSpec {
+        name: "gates",
+        family: "gates",
+        title: "Gate declarations and budgets",
+        text: include_str!("topics/gates.md"),
+    },
+    TopicSpec {
+        name: "gate-selection",
+        family: "gates",
+        title: "Gate event selection, path filters and selectors",
+        text: include_str!("topics/gate-selection.md"),
+    },
+    TopicSpec {
+        name: "gate-confinement",
+        family: "gates",
+        title: "Kernel-enforced project writable roots",
+        text: include_str!("topics/gate-confinement.md"),
+    },
+    TopicSpec {
+        name: "gate-costs",
+        family: "gates",
+        title: "Cost diagnosis, levers and overruns",
+        text: include_str!("topics/gate-costs.md"),
+    },
+    TopicSpec {
+        name: "gate-timings",
+        family: "gates",
+        title: "Per-check timings and landing cost reporting",
+        text: include_str!("topics/gate-timings.md"),
+    },
+    TopicSpec {
+        name: "gate-rounds",
+        family: "gates",
+        title: "Gate rules and the method of a round",
+        text: include_str!("topics/gate-rounds.md"),
+    },
+    TopicSpec {
+        name: "gates-together",
+        family: "gates-together",
+        title: "Measured concurrent batches and host-local acceptance",
+        text: include_str!("topics/gates-together.md"),
+    },
+    TopicSpec {
+        name: "gate-raises",
+        family: "gates",
+        title: "Budget raises and trusted growth counting",
+        text: include_str!("topics/gate-raises.md"),
+    },
+    TopicSpec {
+        name: "base-passes",
+        family: "base-passes",
+        title: "Project adoption, baseline proofs and publication audits",
+        text: include_str!("topics/base-passes.md"),
+    },
+    TopicSpec {
+        name: "slots",
+        family: "slots",
+        title: "Leased fixed-path checkouts kept across changes",
+        text: include_str!("topics/slots.md"),
+    },
+    TopicSpec {
+        name: "progress",
+        family: "progress",
+        title: "Where a series of work stands, read on request",
+        text: include_str!("topics/progress.md"),
+    },
+    TopicSpec {
+        name: "progress-views",
+        family: "progress",
+        title: "Progress views, related series and workspace rollups",
+        text: include_str!("topics/progress-views.md"),
+    },
+    TopicSpec {
+        name: "settlement",
+        family: "progress",
+        title: "Intent and gaps in a named series or milestone",
+        text: include_str!("topics/settlement.md"),
+    },
+    TopicSpec {
+        name: "milestones",
+        family: "milestones",
+        title: "Tracks, waves, readiness and deferral above progress series",
+        text: include_str!("topics/milestones.md"),
+    },
+    TopicSpec {
+        name: "bounded-plans",
+        family: "milestones",
+        title: "Bounded multi-slice plans across series, milestones, briefs and proofs",
+        text: include_str!("topics/bounded-plans.md"),
+    },
+    TopicSpec {
+        name: "schemas",
+        family: "schemas",
+        title: "Versioned surfaces",
+        text: include_str!("topics/schemas.md"),
+    },
+    TopicSpec {
+        name: "schemas-internal",
+        family: "schemas",
+        title: "Internal formats and optional view/event fields",
+        text: include_str!("topics/schemas-internal.md"),
+    },
+    TopicSpec {
+        name: "boundaries",
+        family: "boundaries",
+        title: "Authority and effect boundaries",
+        text: include_str!("topics/boundaries.md"),
+    },
+    TopicSpec {
         name: "guide-topics",
         family: "overview",
         title: "Built-in contracts and run-time guide topics",
-        text: GUIDE_TOPICS,
-    });
-    topics.push(Topic {
+        text: include_str!("topics/guide-topics.md"),
+    },
+    TopicSpec {
         name: "identity-options",
         family: "identity",
         title: "Global options",
-        text: IDENTITY_OPTIONS,
-    });
-    topics.push(Topic {
+        text: include_str!("topics/identity-options.md"),
+    },
+    TopicSpec {
         name: "journal-resolution",
         family: "journal",
         title: "Journal directory resolution and anchors",
-        text: JOURNAL_RESOLUTION,
-    });
-    topics
+        text: include_str!("topics/journal-resolution.md"),
+    },
+];
+
+pub(super) struct Topic {
+    pub(super) name: &'static str,
+    pub(super) family: &'static str,
+    pub(super) title: &'static str,
+    pub(super) text: Cow<'static, str>,
 }
 
-pub(super) fn families(topics: &[Topic<'_>]) -> Vec<&'static str> {
+pub(super) fn topics(read_only_commands: &str) -> Vec<Topic> {
+    TOPICS
+        .iter()
+        .map(|spec| {
+            let text = if spec.text.contains("{READ_ONLY_COMMANDS}") {
+                Cow::Owned(
+                    spec.text
+                        .replace("{READ_ONLY_COMMANDS}", read_only_commands),
+                )
+            } else {
+                Cow::Borrowed(spec.text)
+            };
+            Topic {
+                name: spec.name,
+                family: spec.family,
+                title: spec.title,
+                text,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn families(topics: &[Topic]) -> Vec<&'static str> {
     let mut families = Vec::new();
     for topic in topics {
         if !families.contains(&topic.family) {
@@ -158,7 +557,7 @@ pub(super) fn family_title(name: &str) -> &'static str {
     }
 }
 
-fn family_text(name: &str, topics: &[Topic<'_>]) -> String {
+fn family_text(name: &str, topics: &[Topic]) -> String {
     let mut text = format!("{}\n", family_title(name));
     for topic in topics.iter().filter(|topic| topic.family == name) {
         text.push_str(&format!("  arc guide {:<30} {}\n", topic.name, topic.title));
@@ -166,7 +565,7 @@ fn family_text(name: &str, topics: &[Topic<'_>]) -> String {
     text
 }
 
-pub(super) fn topic_routes(topics: &[Topic<'_>]) -> Vec<(String, String)> {
+pub(super) fn topic_routes(topics: &[Topic]) -> Vec<(String, String)> {
     let mut routes: Vec<_> = topics
         .iter()
         .map(|topic| {

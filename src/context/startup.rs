@@ -38,6 +38,8 @@ struct View {
     subject_only: bool,
     #[serde(skip)]
     read_target: Option<String>,
+    #[serde(skip)]
+    default_branch: Option<String>,
     schema: &'static str,
     selection: &'static str,
     role: &'static str,
@@ -58,6 +60,7 @@ impl View {
             evidence: delta::Evidence::default(),
             subject_only,
             read_target: None,
+            default_branch: None,
             schema: SCHEMA,
             selection: "ledger-inaccessible",
             role: role.as_str(),
@@ -152,14 +155,17 @@ impl View {
             };
             let _ = writeln!(out, "Context incomplete: {reason}");
         }
-        render_choices(&self.choices, &mut out);
+        render_choices(&self.choices, self.default_branch.as_deref(), &mut out);
         for key in [
             "comparison",
+            "repo",
             "claim",
             "checkout",
             "head",
             "snapshot",
             "advisory_handoff",
+            "unconsumed_handoffs",
+            "child_changes",
             "status",
             "recovery",
             "guards",
@@ -176,6 +182,8 @@ impl View {
             "operator_corrections",
             "activity",
             "runs",
+            "latest_conclusion",
+            "recent_landings",
             "recent_retirements",
             "series",
             "workbenches",
@@ -186,6 +194,80 @@ impl View {
             "exits",
         ] {
             if let Some(value) = self.facts.get(key) {
+                if key == "latest_conclusion" {
+                    let file = value["file"].as_str().unwrap_or_default();
+                    let ts = value["timestamp"].as_str();
+                    let show = value["show"].as_str().unwrap_or_default();
+                    match ts {
+                        Some(ts) => {
+                            let _ = writeln!(out, "latest_conclusion: {file} ({ts})  {show}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "latest_conclusion: {file}  {show}");
+                        }
+                    }
+                    continue;
+                }
+                if key == "unconsumed_handoffs" {
+                    let rows = value.as_array().into_iter().flatten();
+                    let mut rendered = Vec::new();
+                    for row in rows {
+                        let file = row["file"].as_str().unwrap_or_default();
+                        let matched = row["match"].as_str().unwrap_or_default();
+                        let show = row["show"].as_str().unwrap_or_default();
+                        rendered.push(format!("{file} [{matched}] ({show})"));
+                    }
+                    if !rendered.is_empty() {
+                        let _ = writeln!(out, "unconsumed_handoffs: {}", rendered.join(", "));
+                    }
+                    continue;
+                }
+                if key == "child_changes" {
+                    let rows = value.as_array().into_iter().flatten();
+                    let items: Vec<&Value> = rows.collect();
+                    if !items.is_empty() {
+                        let _ = writeln!(out, "Child changes:");
+                        for row in items {
+                            render_choice_line(row, "  ", None, &mut out);
+                        }
+                    }
+                    continue;
+                }
+                if key == "workbenches" {
+                    if let Some(details) = self
+                        .facts
+                        .get("workbench_details")
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                    {
+                        let rendered = details
+                            .iter()
+                            .map(|row| {
+                                let name = row["name"].as_str().unwrap_or_default();
+                                let mut meta = Vec::new();
+                                if let Some(ts) = row["last_activity"].as_str() {
+                                    meta.push(ts.to_owned());
+                                }
+                                if let Some(links) = row["links"].as_u64().filter(|n| *n > 0) {
+                                    meta.push(format!("links={links}"));
+                                }
+                                if let Some(show) = row["show"].as_str() {
+                                    meta.push(show.to_owned());
+                                }
+                                if meta.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("{name} ({})", meta.join("; "))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if !rendered.is_empty() {
+                            let _ = writeln!(out, "workbenches: {rendered}");
+                        }
+                        continue;
+                    }
+                }
                 if key == "open_items" {
                     let rendered = value
                         .as_array()
@@ -248,14 +330,22 @@ impl View {
                             {
                                 let _ = write!(out, "  ({n} open rows have consumed sources, check before starting)");
                             }
+                            if row["ready_to_retire"] == Value::Bool(true) {
+                                if let Some(hint) = row["retire_hint"].as_str() {
+                                    let _ = write!(out, "  ready to retire: {hint}");
+                                }
+                            }
                         } else {
                             let _ = write!(
                                 out,
                                 "  {file}  {}/{} confirmed complete",
                                 row["complete"], row["total"]
                             );
+                            if let Some(n) = row["series_count"].as_u64().filter(|n| *n > 1) {
+                                let _ = write!(out, "  ({n} series)");
+                            }
                             if let Some(n) = row["unknown"].as_u64().filter(|n| *n > 0) {
-                                let _ = write!(out, "  {n} unchecked — arc progress {file}");
+                                let _ = write!(out, "  {n} unchecked: arc progress {file}");
                             }
                             if let Some(conclusion) = row["conclusion"].as_str() {
                                 let _ = write!(out, "\n    arc journal show {conclusion}");
@@ -325,8 +415,11 @@ impl View {
                 "operator_corrections",
                 "open_questions",
                 "open_items",
+                "unconsumed_handoffs",
+                "child_changes",
                 "active_lanes",
                 "workbenches",
+                "recent_landings",
                 "recent_retirements",
                 "series",
             ];
@@ -345,11 +438,30 @@ impl View {
                     })
                 })
             {
+                if key == "workbenches" {
+                    let empty = if let Some(details) = self
+                        .facts
+                        .get_mut("workbench_details")
+                        .and_then(Value::as_array_mut)
+                    {
+                        details.pop();
+                        details.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        self.facts.remove("workbench_details");
+                    }
+                }
                 *self.omitted.entry(key).or_default() += 1;
             } else if self.choices.pop().is_some() {
                 *self.omitted.entry("choices").or_default() += 1;
             } else if self.facts.remove("recent_session").is_some() {
                 *self.omitted.entry("recent_session").or_default() += 1;
+            } else if self.facts.remove("latest_conclusion").is_some() {
+                *self.omitted.entry("latest_conclusion").or_default() += 1;
+            } else if self.facts.remove("repo").is_some() {
+                *self.omitted.entry("repo").or_default() += 1;
             } else {
                 if self.subject_only {
                     return if json {
@@ -369,22 +481,37 @@ impl View {
     }
 }
 
-fn render_choice_line(row: &Value, indent: &str, out: &mut String) {
+fn render_choice_line(row: &Value, indent: &str, default_branch: Option<&str>, out: &mut String) {
     let id = row["change_id"].as_str().unwrap_or_default();
     let status = match (row["stage"].as_str(), row["has_patchset"].as_bool()) {
         (Some("opened"), _) | (_, Some(false)) => Some("no-patchset"),
         (Some(stage), _) => Some(stage),
         (None, _) => None,
     };
-    let mut flags = Vec::new();
+    let mut flags: Vec<String> = Vec::new();
     if row["branch_matches"] == Value::Bool(true) {
-        flags.push("branch=true");
+        flags.push("branch=true".to_owned());
     }
     if row["worktree_matches"] == Value::Bool(true) {
-        flags.push("worktree=true");
+        flags.push("worktree=true".to_owned());
     }
     if row["lease_names_change"] == Value::Bool(true) {
-        flags.push("lease=true");
+        flags.push("lease=true".to_owned());
+    }
+    if let Some(target) = row["target_branch"]
+        .as_str()
+        .filter(|t| default_branch.is_some_and(|def| def != *t))
+    {
+        flags.push(format!("target={target}"));
+    }
+    if let Some(days) = row["age_days"].as_i64().filter(|d| *d > 0) {
+        flags.push(format!("age={days}d"));
+    }
+    if let Some(drift) = row["drift"].as_u64().filter(|d| *d > 0) {
+        flags.push(format!("drift=+{drift}"));
+    }
+    if row["stale"] == Value::Bool(true) {
+        flags.push("stale=true".to_owned());
     }
     let _ = write!(out, "{indent}{id}");
     if let Some(status) = status {
@@ -396,14 +523,14 @@ fn render_choice_line(row: &Value, indent: &str, out: &mut String) {
     out.push('\n');
 }
 
-fn render_choices(choices: &[Value], out: &mut String) {
+fn render_choices(choices: &[Value], default_branch: Option<&str>, out: &mut String) {
     if choices.is_empty() {
         return;
     }
     let has_series = choices.iter().any(|row| row["series"].as_str().is_some());
     if !has_series {
         for row in choices {
-            render_choice_line(row, "  ", out);
+            render_choice_line(row, "  ", default_branch, out);
         }
         return;
     }
@@ -429,7 +556,7 @@ fn render_choices(choices: &[Value], out: &mut String) {
             .iter()
             .filter(|row| row["series"].as_str() == Some(file))
         {
-            render_choice_line(row, "  ", out);
+            render_choice_line(row, "  ", default_branch, out);
         }
     }
     let ungrouped: Vec<&Value> = choices
@@ -439,7 +566,7 @@ fn render_choices(choices: &[Value], out: &mut String) {
     if !ungrouped.is_empty() {
         let _ = writeln!(out, "ungrouped:");
         for row in ungrouped {
-            render_choice_line(row, "  ", out);
+            render_choice_line(row, "  ", default_branch, out);
         }
     }
 }
@@ -512,6 +639,25 @@ fn omit_text_field(
     {
         return true;
     }
+    if section == "recent_session"
+        && key == "last_activity"
+        && object.contains_key("last_journal_write")
+    {
+        return true;
+    }
+    if section == "exits" {
+        let count_empty = |k: &str| object.get(k).is_none_or(|v| v.is_null() || is_zero(v));
+        match key {
+            "memories" => return count_empty("project_memories"),
+            "operator_memories" => return count_empty("global_memories"),
+            "debt" => return count_empty("review_debt"),
+            "deferrals" => return count_empty("deferred_findings"),
+            "intakes" => return count_empty("intake"),
+            "fork_list" => return count_empty("forks"),
+            "project_memories" | "global_memories" => return value.is_null() || is_zero(value),
+            _ => {}
+        }
+    }
     match (section, key) {
         (
             "sources",
@@ -530,7 +676,11 @@ fn omit_text_field(
             "activity",
             "open" | "ended" | "unbound" | "conflicts" | "open_deferrals" | "fork_provenance",
         )
-        | ("exits", "active_claims" | "open_items" | "open_questions" | "active_lanes")
+        | (
+            "exits",
+            "active_claims" | "open_items" | "open_questions" | "active_lanes" | "review_debt"
+            | "review_debt_high" | "deferred_findings" | "intake" | "forks" | "recent_landings",
+        )
         | ("recent_session", "artifacts" | "workbenches")
         | ("brief", "required_probes" | "required_reads")
         | ("guards", "history_count")
@@ -799,7 +949,10 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         Ok(None) => {
             view.selection = "no-ledger";
             if !view.subject_only && arg.or(flag).is_none() {
-                let info = activity::exits(ctx, None, view, &States::new());
+                let empty = States::new();
+                let refs = activity::RefSnapshot::read(cwd, &[]);
+                view.default_branch = refs.default_branch(&empty, None, cwd.join(".git").is_dir());
+                let info = activity::exits(ctx, None, Some(&refs), None, view, &empty);
                 if info.has_planning_context {
                     view.safe_read = "planning";
                 }
@@ -819,7 +972,7 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
             view.safe_read = "journal";
             if let Some(dir) = bound {
                 if !view.subject_only && arg.or(flag).is_none() {
-                    let info = activity::exits(ctx, Some(dir), view, &States::new());
+                    let info = activity::exits(ctx, Some(dir), None, None, view, &States::new());
                     if info.has_planning_context {
                         view.safe_read = "planning";
                     }
@@ -903,9 +1056,30 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
             }
         }
     };
+    let is_primary = root.as_deref().is_some_and(|r| r.join(".git").is_dir());
     let Some(state) = selected else {
+        // Order open candidate target branches by frequency so the dominant
+        // target piggybacks on the single `for-each-ref` pass.
+        let mut target_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for s in &candidates {
+            if !s.is_closed() {
+                *target_counts.entry(s.target_branch.as_str()).or_default() += 1;
+            }
+        }
+        let mut target_order: Vec<(&str, usize)> = target_counts.into_iter().collect();
+        target_order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let needed_targets: Vec<&str> = target_order.into_iter().map(|(t, _)| t).collect();
+        let refs = activity::RefSnapshot::read(cwd, &needed_targets);
+        view.default_branch = refs.default_branch(&states, checkout.branch.as_deref(), is_primary);
         let exits_info = if !view.subject_only && arg.or(flag).is_none() {
-            activity::exits(ctx, None, view, &states)
+            activity::exits(
+                ctx,
+                None,
+                Some(&refs),
+                checkout.branch.as_deref(),
+                view,
+                &states,
+            )
         } else {
             activity::ExitsInfo::default()
         };
@@ -941,12 +1115,17 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         } else if exits_info.has_planning_context {
             view.safe_read = "planning";
         }
+        let now = chrono::Utc::now();
         for s in candidates {
             if view.choices.len() == 24 || ids::validate_id_component(&s.change_id).is_err() {
                 *view.omitted.entry("choices").or_default() += 1;
                 continue;
             }
             let (branch, path) = checkout.matches(s);
+            let age_days = (now - s.opened_at).num_days().max(0);
+            let drift = refs.drift_behind(s);
+            let stale = activity::choice_is_stale(s, age_days, drift, now);
+            let target_branch = activity::valid_branch_name(&s.target_branch);
             let mut row = json!({
                 "change_id": s.change_id,
                 "stage": choice_stage(s),
@@ -954,6 +1133,10 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
                 "branch_matches": branch,
                 "worktree_matches": path,
                 "lease_names_change": holder.map(|id| id == s.change_id),
+                "age_days": age_days,
+                "drift": drift,
+                "target_branch": target_branch,
+                "stale": stale,
             });
             if let Some(series) = exits_info.change_series.get(&s.change_id) {
                 row["series"] = Value::String(series.clone());
@@ -999,7 +1182,15 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
     );
     describe(ctx, &store, &states, state, agreed, view);
     if !view.subject_only {
-        activity::change(ctx, &store, &states, state, view);
+        activity::change(
+            ctx,
+            &store,
+            &states,
+            state,
+            checkout.branch.as_deref(),
+            is_primary,
+            view,
+        );
     } else if crate::operator_corrections::applies(state) {
         view.gap("operator-corrections-unchecked");
     }
@@ -1546,4 +1737,723 @@ fn project_references(state: &ChangeState, report: &status::StatusReport, view: 
             })
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ActorSource, Event, Payload, SCHEMA_VERSION};
+    use chrono::{DateTime, Utc};
+
+    fn ts(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn jev(val: Value) -> journal::JournalEvent {
+        serde_json::from_value(val).expect("valid journal event fixture")
+    }
+
+    fn opened_state(id: &str, branch: &str, target: &str, at: DateTime<Utc>) -> ChangeState {
+        let payload: Payload = serde_json::from_value(json!({
+            "event_type": "change-opened",
+            "slug": id,
+            "title": "CANARY private title",
+            "profile": "local",
+            "target_branch": target,
+            "branch": branch,
+            "base": "0000000000000000000000000000000000000001",
+        }))
+        .expect("valid change-opened payload");
+        let event = Event {
+            schema_version: SCHEMA_VERSION,
+            event_id: ids::new_event_id().unwrap(),
+            repository_id: "repo-1".into(),
+            change_id: id.into(),
+            actor: "tester".into(),
+            actor_source: Some(ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            model: None,
+            model_provenance: Default::default(),
+            harness: None,
+            session: None,
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            created_at: at,
+            payload,
+        };
+        crate::state::reduce(&[event]).expect("reduce opened state")
+    }
+
+    fn assert_no_t3_markers(text: &str) {
+        for forbidden in [
+            "t3_delegates",
+            "t3-projection",
+            "t3-thread://",
+            "tapes exchange",
+            "thread_id",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "unexpected T3 marker `{forbidden}` in startup output:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_series_ready_to_retire_and_deduped_retirements() {
+        let now = ts("2026-12-25T07:00:00Z");
+        let c_shared = "20261225T050000Z-wave-one-conclusion.md";
+        let c_other = "20261225T040000Z-wave-zero-conclusion.md";
+        let mut events = vec![
+            // Active completed series (open == 0 -> ready_to_retire)
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T01:00:00Z",
+                "topic": "done-track",
+                "event": "note",
+                "file": "20261225T010000Z-done-track-progress.md",
+                "title": "CANARY done track"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T01:01:00Z",
+                "topic": "done-track",
+                "event": "item-added",
+                "file": "20261225T010000Z-done-track-progress.md",
+                "item": "i1",
+                "title": "CANARY done item"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T01:02:00Z",
+                "topic": "done-track",
+                "event": "item-done",
+                "file": "20261225T010000Z-done-track-progress.md",
+                "item": "i1"
+            })),
+            // Active incomplete series (open == 1 -> no ready_to_retire)
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T02:00:00Z",
+                "topic": "live-track",
+                "event": "note",
+                "file": "20261225T020000Z-live-track-progress.md",
+                "title": "CANARY live track"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T02:01:00Z",
+                "topic": "live-track",
+                "event": "item-added",
+                "file": "20261225T020000Z-live-track-progress.md",
+                "item": "i1",
+                "title": "CANARY live item"
+            })),
+        ];
+        // Four retired series sharing one conclusion + one older distinct conclusion.
+        for (i, (topic, concl, ret_ts)) in [
+            ("ret-a", c_shared, "2026-12-25T05:04:00Z"),
+            ("ret-b", c_shared, "2026-12-25T05:03:00Z"),
+            ("ret-c", c_shared, "2026-12-25T05:02:00Z"),
+            ("ret-d", c_shared, "2026-12-25T05:01:00Z"),
+            ("ret-e", c_other, "2026-12-25T04:01:00Z"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = format!("20261225T030{i}00Z-{topic}-progress.md");
+            events.push(jev(json!({
+                "schema": "journal-events/2",
+                "ts": format!("2026-12-25T03:0{i}:00Z"),
+                "topic": topic,
+                "event": "note",
+                "file": file,
+                "title": "CANARY retired"
+            })));
+            events.push(jev(json!({
+                "schema": "journal-events/2",
+                "ts": ret_ts,
+                "topic": topic,
+                "event": "consumed",
+                "file": file,
+                "outcome": "superseded",
+                "decision": concl,
+                "decision_kind": "conclusion"
+            })));
+        }
+
+        let mut view = View::new(ExecutionRole::Lead, false);
+        let (active_count, _) = activity::test_series_rows(events, &States::new(), &mut view, now);
+        assert_eq!(active_count, 2);
+
+        let series = view.facts["series"].as_array().unwrap();
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0]["open"], 1);
+        assert!(series[0].get("ready_to_retire").is_none());
+        assert_eq!(series[1]["open"], 0);
+        assert_eq!(series[1]["ready_to_retire"], true);
+        assert_eq!(series[1]["retire_hint"], "arc progress retire done-track");
+
+        let retired = view.facts["recent_retirements"].as_array().unwrap();
+        assert_eq!(retired.len(), 2, "{retired:?}");
+        assert_eq!(retired[0]["conclusion"], c_shared);
+        assert_eq!(retired[0]["series_count"], 4);
+        assert_eq!(retired[1]["conclusion"], c_other);
+        assert!(retired[1].get("series_count").is_none());
+
+        let text = view.render(false);
+        assert!(text.contains("ready to retire: arc progress retire done-track"));
+        assert!(text.contains("(4 series)"));
+        assert!(!text.contains("CANARY"));
+        for line in text.lines() {
+            assert_eq!(line, line.trim_end(), "trailing ws: {line:?}");
+        }
+    }
+
+    #[test]
+    fn startup_planning_signals_latest_conclusion_handoff_priority_and_last_journal_write() {
+        let now = ts("2026-12-25T07:00:00Z");
+        let events = vec![
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T01:00:00Z",
+                "topic": "early-handoff",
+                "event": "note",
+                "file": "20261225T010000Z-early-handoff-handoff.md",
+                "harness": "codex",
+                "session": "sess-001"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T02:00:00Z",
+                "topic": "newer-todo",
+                "event": "note",
+                "file": "20261225T020000Z-newer-todo-todo.md",
+                "harness": "codex",
+                "session": "sess-001"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T03:00:00Z",
+                "topic": "shipped",
+                "event": "note",
+                "file": "20261225T030000Z-shipped-conclusion.md",
+                "harness": "codex",
+                "session": "sess-001"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T03:30:00Z",
+                "topic": "fact-a",
+                "event": "note",
+                "file": "20261225T033000Z-fact-a-memory.md"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T03:40:00Z",
+                "topic": "fact-b",
+                "event": "note",
+                "file": "20261225T034000Z-fact-b-memory.md"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T03:45:00Z",
+                "topic": "fact-b",
+                "event": "consumed",
+                "file": "20261225T034000Z-fact-b-memory.md",
+                "outcome": "done"
+            })),
+        ];
+
+        assert_eq!(activity::active_memory_count(&events), 1);
+
+        let mut view = View::new(ExecutionRole::Lead, false);
+        let planning = activity::test_planning_signals(events, &mut view, now);
+        assert_eq!(planning.open_items, 2);
+        assert!(planning.recent_session_ts.is_some());
+
+        // Unconsumed handoff sorts ahead of newer todo.
+        let open_items = view.facts["open_items"].as_array().unwrap();
+        assert_eq!(open_items[0]["kind"], "handoff");
+        assert_eq!(
+            open_items[0]["file"],
+            "20261225T010000Z-early-handoff-handoff.md"
+        );
+        assert_eq!(open_items[1]["kind"], "todo");
+
+        // Latest conclusion pointer.
+        assert_eq!(
+            view.facts["latest_conclusion"]["file"],
+            "20261225T030000Z-shipped-conclusion.md"
+        );
+        assert_eq!(
+            view.facts["latest_conclusion"]["show"],
+            "arc journal show 20261225T030000Z-shipped-conclusion.md"
+        );
+        assert_eq!(
+            view.facts["latest_conclusion"]["timestamp"],
+            "2026-12-25T03:00:00Z"
+        );
+
+        // Explicit last_journal_write label on recent_session.
+        assert_eq!(
+            view.facts["recent_session"]["last_journal_write"],
+            "2026-12-25T03:00:00Z"
+        );
+        let text = view.render(false);
+        assert!(
+            text.contains("last journal write=2026-12-25T03:00:00Z"),
+            "{text}"
+        );
+        assert!(!text.contains("last activity="), "{text}");
+        assert!(
+            text.contains("latest_conclusion: 20261225T030000Z-shipped-conclusion.md"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn startup_open_workbenches_event_only_links_and_show_hint() {
+        let now = ts("2026-12-25T07:00:00Z");
+        let events = vec![
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T01:00:00Z",
+                "topic": "bench-a",
+                "event": "workbench-opened",
+                "workbench": "bench-a-20261225",
+                "purpose": "CANARY private purpose"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T02:00:00Z",
+                "topic": "bench-a",
+                "event": "workbench-linked",
+                "workbench": "bench-a-20261225",
+                "changes": ["chg-1"]
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T03:00:00Z",
+                "topic": "bench-a",
+                "event": "workbench-linked",
+                "workbench": "bench-a-20261225",
+                "artifacts": ["20261225T010000Z-note-plan.md"]
+            })),
+        ];
+
+        let mut view = View::new(ExecutionRole::Lead, false);
+        let count = activity::test_emit_workbenches(events, &mut view, now);
+        assert_eq!(count, 1);
+        assert_eq!(view.facts["workbenches"], json!(["bench-a-20261225"]));
+        let details = view.facts["workbench_details"].as_array().unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["name"], "bench-a-20261225");
+        assert_eq!(details[0]["last_activity"], "2026-12-25T03:00:00Z");
+        assert_eq!(details[0]["links"], 2);
+        assert_eq!(
+            details[0]["show"],
+            "arc journal workbench show bench-a-20261225"
+        );
+        assert!(!details[0].to_string().contains("CANARY"));
+    }
+
+    #[test]
+    fn startup_workbench_details_stays_lockstep_with_workbenches_on_oversize_and_eviction() {
+        let now = ts("2026-12-25T07:00:00Z");
+        let mut events = Vec::new();
+        // Oversize workbench (> 96 bytes) as the newest event must be omitted from
+        // both `workbenches` and `workbench_details` without desyncing indices.
+        events.push(jev(json!({
+            "schema": "journal-events/2",
+            "ts": "2026-12-25T06:59:00Z",
+            "topic": "wb-over",
+            "event": "workbench-opened",
+            "workbench": format!("wb-over-{}", "x".repeat(95)),
+            "purpose": "CANARY oversize"
+        })));
+        for i in 0..14 {
+            events.push(jev(json!({
+                "schema": "journal-events/2",
+                "ts": format!("2026-12-25T05:{i:02}:00Z"),
+                "topic": format!("wb-{i:02}"),
+                "event": "workbench-opened",
+                "workbench": format!("wb-{i:02}-{}", "w".repeat(30)),
+                "purpose": "CANARY purpose"
+            })));
+        }
+
+        let mut view = View::new(ExecutionRole::Lead, false);
+        view.selection = "no-match";
+        view.safe_read = "planning";
+        view.journal = "local";
+        let count = activity::test_emit_workbenches(events.clone(), &mut view, now);
+        assert_eq!(count, 15);
+        assert_eq!(view.omitted.get("workbenches"), Some(&3));
+        assert!(!view.omitted.contains_key("workbench_details"));
+        let wbs = view.facts["workbenches"].as_array().unwrap();
+        let details = view.facts["workbench_details"].as_array().unwrap();
+        assert_eq!(wbs.len(), 12);
+        assert_eq!(details.len(), 12);
+        for (name, detail) in wbs.iter().zip(details.iter()) {
+            assert_eq!(name, &detail["name"]);
+            assert!(!name.as_str().unwrap().contains("wb-over-"));
+        }
+
+        // Now force eviction via `View::bounded` by padding other facts so
+        // `workbenches` must pop items; `workbench_details` must pop in lockstep.
+        let make_pressured = || {
+            let mut v = View::new(ExecutionRole::Lead, false);
+            v.selection = "no-match";
+            v.safe_read = "choose";
+            v.journal = "local";
+            activity::test_emit_workbenches(events.clone(), &mut v, now);
+            for i in 0..24 {
+                v.choices.push(json!({
+                    "change_id": format!("chg-{i:02}-{}", "c".repeat(48)),
+                    "stage": "snapshotted",
+                    "has_patchset": true,
+                    "age_days": 4,
+                    "drift": 2,
+                    "target_branch": "master",
+                    "stale": false
+                }));
+            }
+            v
+        };
+
+        let bounded_json = make_pressured().bounded(true);
+        assert!(bounded_json.len() < LIMIT);
+        let parsed: Value = serde_json::from_str(&bounded_json).unwrap();
+        assert!(parsed["omitted"].get("workbench_details").is_none());
+        let b_wbs = parsed["workbenches"].as_array().unwrap();
+        let b_details = parsed
+            .get("workbench_details")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        assert_eq!(b_wbs.len(), b_details.len(), "{parsed}");
+        for (name, detail) in b_wbs.iter().zip(b_details.iter()) {
+            assert_eq!(name, &detail["name"]);
+        }
+
+        let bounded_text = make_pressured().bounded(false);
+        assert!(bounded_text.len() < LIMIT);
+        assert!(!bounded_text.contains("Omitted workbench_details:"));
+    }
+
+    #[test]
+    fn startup_ref_snapshot_parses_upstream_track_forks_and_drift() {
+        assert_eq!(activity::parse_upstream_track("", ""), None);
+        assert_eq!(
+            activity::parse_upstream_track("refs/remotes/origin/master", "gone"),
+            None
+        );
+        assert_eq!(
+            activity::parse_upstream_track("refs/remotes/origin/master", ""),
+            Some((0, 0))
+        );
+        assert_eq!(
+            activity::parse_upstream_track("refs/remotes/origin/master", "ahead 5"),
+            Some((5, 0))
+        );
+        assert_eq!(
+            activity::parse_upstream_track("refs/remotes/origin/master", "behind 3"),
+            Some((0, 3))
+        );
+        assert_eq!(
+            activity::parse_upstream_track("refs/remotes/origin/master", "ahead 2, behind 3"),
+            Some((2, 3))
+        );
+        assert_eq!(
+            activity::parse_upstream_track("refs/remotes/origin/master", "unexpected"),
+            None
+        );
+
+        assert_eq!(activity::parse_ahead_behind("1 0"), Some((1, 0)));
+        assert_eq!(activity::parse_ahead_behind("4 192"), Some((4, 192)));
+        assert_eq!(activity::parse_ahead_behind("1 2 3"), None);
+        assert_eq!(activity::parse_ahead_behind("bad"), None);
+
+        let raw = concat!(
+            "refs/heads/master\0aaaa\0\0refs/remotes/origin/master\0ahead 2, behind 1\00 0\n",
+            "refs/heads/arc/child-1\0bbbb\0\0\0\03 7\n",
+            "refs/heads/fork/exp\0cccc\0\0\0\01 4\n",
+            "refs/remotes/origin/HEAD\0dddd\0origin/master\0\0\00 2\n"
+        );
+        let snap = activity::RefSnapshot::parse(raw, Some("master"));
+        assert_eq!(snap.origin_head.as_deref(), Some("master"));
+        assert!(snap.branches.contains_key("fork/exp"));
+
+        let now = ts("2026-12-25T07:00:00Z");
+        let ch = opened_state("child-1", "arc/child-1", "master", now);
+        let mut states = States::new();
+        states.insert(ch.change_id.clone(), ch.clone());
+
+        assert_eq!(
+            snap.default_branch(&states, Some("arc/child-1"), false)
+                .as_deref(),
+            Some("master")
+        );
+        assert_eq!(
+            snap.repo_upstream_state(Some("master"), Some("arc/child-1")),
+            Some(json!({
+                "branch": "master",
+                "upstream_ahead": 2,
+                "upstream_behind": 1,
+            }))
+        );
+        // Field 2 of `ahead-behind:refs/heads/master` (`3 7`) is behind-count = 7.
+        assert_eq!(snap.drift_behind(&ch), Some(7));
+    }
+
+    #[test]
+    fn startup_checkout_child_changes_and_unconsumed_handoffs_zero_t3() {
+        let now = ts("2026-12-25T07:00:00Z");
+        let parent = opened_state("parent-1", "arc/integration-branch", "master", now);
+        let child = opened_state(
+            "child-1",
+            "arc/child-1",
+            "arc/integration-branch",
+            now - chrono::Duration::days(3),
+        );
+        let sibling = opened_state("sibling-1", "arc/sibling-1", "master", now);
+        let mut states = States::new();
+        states.insert(parent.change_id.clone(), parent.clone());
+        states.insert(child.change_id.clone(), child);
+        states.insert(sibling.change_id.clone(), sibling);
+
+        let refs = activity::RefSnapshot::parse(
+            "refs/heads/arc/child-1\0bbbb\0\0\0\x001 4\n",
+            Some("arc/integration-branch"),
+        );
+        let children = activity::collect_child_changes(&refs, &states, &parent, now);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0]["change_id"], "child-1");
+        assert_eq!(children[0]["age_days"], 3);
+        assert_eq!(children[0]["drift"], 4);
+
+        let events = vec![
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T04:00:00Z",
+                "topic": "linked-ho",
+                "event": "note",
+                "file": "20261225T040000Z-linked-ho-handoff.md",
+                "session_link": "t3-thread://v2/env-1/t3-forbidden-id",
+                "handoff_link": {
+                    "repository_id": "repo-1",
+                    "change_id": "parent-1",
+                    "observed_head": null
+                }
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T05:00:00Z",
+                "topic": "sess-ho",
+                "event": "note",
+                "file": "20261225T050000Z-sess-ho-handoff.md",
+                "harness": "codex",
+                "session": "sess-native-1",
+                "session_link": "t3-thread://v2/env-1/t3-forbidden-id"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T06:00:00Z",
+                "topic": "done-ho",
+                "event": "note",
+                "file": "20261225T060000Z-done-ho-handoff.md",
+                "harness": "codex",
+                "session": "sess-native-1"
+            })),
+            jev(json!({
+                "schema": "journal-events/2",
+                "ts": "2026-12-25T06:01:00Z",
+                "topic": "done-ho",
+                "event": "consumed",
+                "file": "20261225T060000Z-done-ho-handoff.md",
+                "outcome": "done"
+            })),
+        ];
+        let handoffs = activity::collect_unconsumed_handoffs(
+            &events,
+            "repo-1",
+            "parent-1",
+            Some("codex"),
+            Some("sess-native-1"),
+        );
+        assert_eq!(handoffs.len(), 2, "{handoffs:?}");
+        assert_eq!(handoffs[0]["file"], "20261225T050000Z-sess-ho-handoff.md");
+        assert_eq!(handoffs[0]["match"], "session");
+        assert_eq!(handoffs[1]["file"], "20261225T040000Z-linked-ho-handoff.md");
+        assert_eq!(handoffs[1]["match"], "change");
+
+        let mut view = View::new(ExecutionRole::Lead, false);
+        view.selection = "checkout";
+        view.change_id = Some("parent-1".into());
+        view.facts.insert("child_changes", Value::Array(children));
+        view.facts
+            .insert("unconsumed_handoffs", Value::Array(handoffs));
+        let rendered_json = view.render(true);
+        let rendered_text = view.render(false);
+        assert_no_t3_markers(&rendered_json);
+        assert_no_t3_markers(&rendered_text);
+        assert!(!rendered_json.contains("t3-forbidden-id"));
+        assert!(!rendered_text.contains("t3-forbidden-id"));
+    }
+
+    #[test]
+    fn startup_view_bounded_evicts_new_sections_within_8192_bytes() {
+        let make_heavy_view = || {
+            let mut view = View::new(ExecutionRole::Lead, false);
+            view.selection = "no-match";
+            view.safe_read = "choose";
+            view.journal = "local";
+            view.facts.insert(
+                "repo",
+                json!({"branch": "master", "upstream_ahead": 2, "upstream_behind": 1}),
+            );
+            view.facts.insert(
+                "latest_conclusion",
+                json!({
+                    "file": "20261225T060000Z-big-wave-conclusion.md",
+                    "timestamp": "2026-12-25T06:00:00Z",
+                    "show": "arc journal show 20261225T060000Z-big-wave-conclusion.md"
+                }),
+            );
+            view.facts.insert(
+                "unconsumed_handoffs",
+                Value::Array(
+                    (0..20)
+                        .map(|i| {
+                            let f = format!("20261225T05{i:02}00Z-handoff-item-{i:02}-handoff.md");
+                            json!({
+                                "file": f,
+                                "match": "change",
+                                "show": format!("arc journal show {f}")
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            view.facts.insert(
+                "child_changes",
+                Value::Array(
+                    (0..25)
+                        .map(|i| {
+                            json!({
+                                "change_id": format!("child-change-{i:02}-{}", "a".repeat(32)),
+                                "stage": "snapshotted",
+                                "has_patchset": true,
+                                "age_days": 5,
+                                "drift": 2,
+                                "stale": false
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            view.facts.insert(
+                "workbench_details",
+                Value::Array(
+                    (0..25)
+                        .map(|i| {
+                            let name = format!("workbench-{i:02}-{}", "w".repeat(30));
+                            json!({
+                                "name": name,
+                                "last_activity": "2026-12-25T06:00:00Z",
+                                "links": 3,
+                                "show": format!("arc journal workbench show {name}")
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            view.facts.insert(
+                "workbenches",
+                Value::Array(
+                    (0..25)
+                        .map(|i| json!(format!("workbench-{i:02}-{}", "w".repeat(30))))
+                        .collect(),
+                ),
+            );
+            view.facts.insert(
+                "recent_landings",
+                Value::Array(
+                    (0..25)
+                        .map(|i| json!(format!("landed-change-{i:02}-{}", "z".repeat(30))))
+                        .collect(),
+                ),
+            );
+            view.facts.insert(
+                "exits",
+                json!({
+                    "open_changes": 0,
+                    "active_claims": 0,
+                    "project_memories": 2,
+                    "global_memories": 3,
+                    "review_debt": 4,
+                    "review_debt_high": 1,
+                    "deferred_findings": 2,
+                    "intake": 1,
+                    "forks": 1,
+                    "recent_landings": 25,
+                    "memories": "journal list --kind memory --active",
+                    "operator_memories": "journal --global list --kind memory --active",
+                    "debt": "list --debt",
+                    "deferrals": "catchup",
+                    "intakes": "catchup",
+                    "fork_list": "fork list",
+                }),
+            );
+            view
+        };
+
+        let bounded_json = make_heavy_view().bounded(true);
+        assert!(
+            bounded_json.len() < LIMIT,
+            "JSON exceeded {LIMIT}: {}",
+            bounded_json.len()
+        );
+        let parsed: Value = serde_json::from_str(&bounded_json).expect("valid JSON");
+        assert_eq!(parsed["schema"], SCHEMA);
+        assert_eq!(parsed["incomplete"], true);
+        assert_no_t3_markers(&bounded_json);
+
+        let bounded_text = make_heavy_view().bounded(false);
+        assert!(
+            bounded_text.len() < LIMIT,
+            "text exceeded {LIMIT}: {}",
+            bounded_text.len()
+        );
+        assert_no_t3_markers(&bounded_text);
+        for line in bounded_text.lines() {
+            assert_eq!(line, line.trim_end(), "trailing ws: {line:?}");
+        }
+    }
+
+    #[test]
+    fn startup_branch_name_validation_rejects_urls_and_prose() {
+        assert_eq!(activity::valid_branch_name("master"), Some("master"));
+        assert_eq!(
+            activity::valid_branch_name("arc/capture-engine"),
+            Some("arc/capture-engine")
+        );
+        assert_eq!(
+            activity::valid_branch_name("feat/v1.2_a"),
+            Some("feat/v1.2_a")
+        );
+        assert!(activity::valid_branch_name("").is_none());
+        assert!(activity::valid_branch_name("t3-thread://v2/env/id").is_none());
+        assert!(activity::valid_branch_name("branch with spaces").is_none());
+        assert!(activity::valid_branch_name("../escape").is_none());
+        assert!(activity::valid_branch_name(&"a".repeat(97)).is_none());
+    }
 }
