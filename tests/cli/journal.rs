@@ -12175,11 +12175,10 @@ fn promote_files_the_write_with_its_own_identity() {
     assert!(doctored.contains("problems:\n  (none)"), "{doctored}");
 }
 
-/// Recovery can finish a promotion whose outbox entry is still there. Filing
-/// that entry again acknowledges the note instead of publishing it twice, and
-/// a different note written in the same second is still filed.
+/// Two sessions can spool the same text under the same second. Each entry is a
+/// write of its own: promoting both files both.
 #[test]
-fn promoting_an_entry_recovery_already_filed_does_not_duplicate_it() {
+fn identical_writes_spooled_in_one_second_are_both_filed() {
     let repo = Repo::new();
     let sealed = unwritable_journal(&repo);
     stdout(
@@ -12189,26 +12188,20 @@ fn promoting_an_entry_recovery_already_filed_does_not_duplicate_it() {
             .write_stdin("deferred once\n"),
     );
     reopen(&sealed);
-    let entry = outbox(&repo).join(&spool_files(&repo)[0]);
-    let kept = fs::read_to_string(&entry).unwrap();
-    let promote = || {
-        stdout(repo.arc(&repo.root).env("ARC_JOURNAL_DIR", &sealed).args([
-            "journal",
-            "spool",
-            "--promote",
-        ]))
-    };
-    promote();
-
-    fs::write(&entry, &kept).unwrap();
-    let again = promote();
-    assert!(again.contains("already filed"), "{again}");
-    assert_eq!(journal_events(&sealed).len(), 1);
+    let name = spool_files(&repo)[0].clone();
+    let entry = outbox(&repo).join(&name);
+    fs::copy(&entry, outbox(&repo).join(format!("twin-{name}"))).unwrap();
+    let promoted = stdout(repo.arc(&repo.root).env("ARC_JOURNAL_DIR", &sealed).args([
+        "journal",
+        "spool",
+        "--promote",
+    ]));
+    assert!(promoted.contains("promoted 2, kept 0"), "{promoted}");
     assert!(spool_files(&repo).is_empty());
 
-    fs::write(&entry, kept.replace("deferred once", "deferred twice")).unwrap();
-    promote();
-    assert_eq!(journal_events(&sealed).len(), 2);
+    let events = journal_events(&sealed);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_ne!(events[0]["file"], events[1]["file"]);
 }
 
 /// A spool file arc cannot read is the only copy of that write, so it is

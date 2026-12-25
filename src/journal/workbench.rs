@@ -2587,6 +2587,7 @@ mod tests {
             events_delta: None,
             receipt: None,
             promotion: None,
+            spooled: None,
         };
         let path = super::super::exchange_pending_path(dir);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

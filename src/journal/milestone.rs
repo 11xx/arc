@@ -731,7 +731,17 @@ fn publish_start(
     records: &[JournalEvent],
     events: &super::JournalTransitionLock,
 ) -> Result<()> {
-    super::publish_body_and_events_locked(dir, file, None, body, records, Vec::new(), false, events)
+    super::publish_body_and_events_locked(
+        dir,
+        file,
+        None,
+        body,
+        records,
+        Vec::new(),
+        false,
+        None,
+        events,
+    )
 }
 
 struct Open {
