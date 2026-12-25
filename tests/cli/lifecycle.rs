@@ -2580,8 +2580,9 @@ fn closed_change_append_policy_matches_command_families() {
 }
 
 /// Claim: append refusals have one authority while read-only lifecycle filters
-/// and publication budget-context checks remain explicit. Rejects a new
-/// unclassified closure check or a local append guard.
+/// and publication budget-context checks remain explicit. Every command
+/// source is read, child modules included. Rejects a new unclassified closure
+/// check or a local append guard.
 #[test]
 fn append_policy_has_a_single_authority() {
     let commands = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
@@ -2594,29 +2595,31 @@ fn append_policy_has_a_single_authority() {
         // Measurement selects the open change supplying authoritative gate declarations.
         "gate_reports.rs::measurement_declarations::.filter(|state|!state.is_closed()&&state.branch==branch)",
         "gate_reports.rs::measurement_declarations::!state.is_closed()",
+        // A paired measurement runs beside an open change and appends nothing.
+        "gate_reports/pair.rs::plan::!state.is_closed()",
         "claims.rs::ready_candidate::!candidate.is_closed()",
         "fork.rs::open_change_on_branch::.find(|state|!state.is_closed()&&state.branch==branch)",
-        "gatekeeping.rs::check_tagged::ifstate.is_closed(){",
-        "gatekeeping.rs::check::ifst.is_closed()||crate::declarations::for_change(&ctx.cwd,&st)?.target_unreadable{",
-        "gatekeeping.rs::check_tagged::letshape=ifstate.is_closed()",
-        "gatekeeping.rs::integrate_queue::ifstate.is_closed(){",
-        "gatekeeping.rs::integration_history::ifst.is_closed()||!gitio::branch_exists(&ctx.cwd,target){",
-        "gatekeeping.rs::integration_history_with_policy::ifst.is_closed(){",
-        "gatekeeping.rs::close::ifst.is_closed(){",
+        "gatekeeping/checks.rs::check_tagged::ifstate.is_closed(){",
+        "gatekeeping/checks.rs::check::ifst.is_closed()||crate::declarations::for_change(&ctx.cwd,&st)?.target_unreadable{",
+        "gatekeeping/checks.rs::check_tagged::letshape=ifstate.is_closed()",
+        "gatekeeping/integrating.rs::integrate_queue::ifstate.is_closed(){",
+        "gatekeeping/integrating.rs::integration_history::ifst.is_closed()||!gitio::branch_exists(&ctx.cwd,target){",
+        "gatekeeping/integrating.rs::integration_history_with_policy::ifst.is_closed(){",
+        "gatekeeping/closing.rs::close::ifst.is_closed(){",
         "provisional.rs::integrate_provisionally_inner::ifstate.is_closed(){",
         // Publication selects the open change supplying budget authority.
         "publication.rs::publication_gates::.filter(|state|!state.is_closed()&&state.branch==target)",
         "publication.rs::publication_gates::ifstate.is_closed()",
-        "gatekeeping.rs::integrate_one::ifst.is_closed()&&matches!(closed_behavior,ClosedBehavior::SkipTagged){",
-        "gatekeeping.rs::queue_dry_run::ifst.is_closed(){",
-        "gatekeeping.rs::queue_step::ifst.is_closed(){",
-        "gatekeeping.rs::rebase::ifst.is_closed(){",
+        "gatekeeping/integrating.rs::integrate_one::ifst.is_closed()&&matches!(closed_behavior,ClosedBehavior::SkipTagged){",
+        "gatekeeping/integrating.rs::queue_dry_run::ifst.is_closed(){",
+        "gatekeeping/integrating.rs::queue_step::ifst.is_closed(){",
+        "gatekeeping/rebasing.rs::rebase::ifst.is_closed(){",
         "hooks.rs::change_for_branch::ifstate.is_closed(){",
         "audit.rs::plan_debt_of::letpatchset_id=ifst.is_closed(){",
         "hooks.rs::post_commit::ifstate.is_closed(){",
         "checkpoint.rs::record_checkpoint::ifstate.is_closed(){",
         "hooks.rs::prepare_commit_msg::ifstate.is_closed(){",
-        "land.rs::plan::ifmember.is_closed(){",
+        "land/planning.rs::plan::ifmember.is_closed(){",
         "lifecycle.rs::begin::ifst.is_closed(){",
         "lifecycle.rs::list::.filter(|state|!open_only||!state.is_closed())",
         "lifecycle.rs::list_row::\"state\":ifstate.is_closed(){\"closed\"}else{\"open\"},",
@@ -2628,23 +2631,21 @@ fn append_policy_has_a_single_authority() {
         "rewrite.rs::trailers::.filter(|state|!state.is_closed()&&state.branch==branch)",
         "roles.rs::print::letcurrent_head=ifstate.is_closed(){",
         "stats.rs::change_stats::state:ifstate.is_closed(){\"closed\"}else{\"open\"},",
-        "workspace.rs::restack::.filter(|candidate|!candidate.is_closed()&&candidate.blocked_by.contains(&change_id))",
-        "workspace.rs::restack::if!state.is_closed(){",
-        "workspace.rs::ledger_queues::.filter(|state|!state.is_closed()&&crate::inbox::needs_review(state))",
-        "workspace.rs::ledger_queues::if!state.is_closed()&&crate::inbox::needs_review(state){",
-        "workspace.rs::registration_ledger::if!state.is_closed(){",
-        "workspace.rs::workspace_list::.filter(|state|!state.is_closed())",
+        "workspace/restacking.rs::restack::.filter(|candidate|!candidate.is_closed()&&candidate.blocked_by.contains(&change_id))",
+        "workspace/restacking.rs::restack::if!state.is_closed(){",
+        "workspace/backlog.rs::ledger_queues::.filter(|state|!state.is_closed()&&crate::inbox::needs_review(state))",
+        "workspace/backlog.rs::ledger_queues::if!state.is_closed()&&crate::inbox::needs_review(state){",
+        "workspace/retirement.rs::registration_ledger::if!state.is_closed(){",
+        "workspace/listing.rs::workspace_list::.filter(|state|!state.is_closed())",
     ];
     let mut found = Vec::new();
     let mut bailing = Vec::new();
 
-    for entry in fs::read_dir(commands).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
-            continue;
-        }
+    let mut sources = Vec::new();
+    super::schemas::collect_sources(&commands, &mut sources);
+    for path in sources {
         let source = fs::read_to_string(&path).unwrap();
-        let file = path.file_name().unwrap().to_string_lossy();
+        let file = path.strip_prefix(&commands).unwrap().display();
         for (offset, _) in source.match_indices("is_closed()") {
             let function = source[..offset]
                 .lines()
@@ -2692,7 +2693,8 @@ fn append_policy_has_a_single_authority() {
                         .chars()
                         .filter(|character| !character.is_whitespace())
                         .collect::<String>();
-                    let lifecycle_close = site == "gatekeeping.rs::close::ifst.is_closed(){"
+                    let lifecycle_close = site
+                        == "gatekeeping/closing.rs::close::ifst.is_closed(){"
                         && compact_block.contains(r#"bail!("change{change_id}isalreadyclosed");"#);
                     let publication_context = site == "publication.rs::publication_gates::ifstate.is_closed()"
                         && compact_block.contains(r#"bail!("publication--changemustnametheopenchangeowningthetargetbranchatthisrevision");"#);

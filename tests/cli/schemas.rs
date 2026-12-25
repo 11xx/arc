@@ -63,10 +63,13 @@ fn schema_constants() -> Vec<(String, String)> {
             let Some((declaration, rest)) = line.split_once(": &str = \"") else {
                 continue;
             };
-            let declaration = declaration.strip_prefix("pub ").unwrap_or(declaration);
-            let Some(name) = declaration.strip_prefix("const ") else {
+            // Whatever its visibility: `const`, `pub const`, `pub(super) const`.
+            let Some((visibility, name)) = declaration.split_once("const ") else {
                 continue;
             };
+            if !visibility.is_empty() && !visibility.starts_with("pub") {
+                continue;
+            }
             let name = name.trim();
             if !name.contains("SCHEMA") {
                 continue;
@@ -80,7 +83,7 @@ fn schema_constants() -> Vec<(String, String)> {
     found
 }
 
-fn collect_sources(at: &Path, sources: &mut Vec<PathBuf>) {
+pub(super) fn collect_sources(at: &Path, sources: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(at).unwrap().filter_map(Result::ok) {
         let path = entry.path();
         if path.is_dir() {
