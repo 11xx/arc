@@ -3221,3 +3221,144 @@ fn message_list_global_and_filtered_matches_messages() {
     assert!(text.contains("beta warning"), "{text}");
     assert!(!text.contains("alpha note"), "{text}");
 }
+
+#[test]
+fn catchup_thread_exposes_advisory_native_sessions_with_zero_arc_writes_round_trip() {
+    let repo = Repo::new();
+    let env_id = "dddddddd-4444-4444-8444-444444444444";
+    let parent_tid = "parent-lead-thread";
+    let delegate_tid = "failed-delegate-thread";
+    let delegate_native_id = "ae74cc12-04b8-4eae-8024-66843a24e2c9";
+    let parent_native_id = "codex-parent-session";
+    let t3_home = repo.home.join(".t3");
+
+    write_t3_thread_db(
+        &t3_home,
+        env_id,
+        &format!(
+            "INSERT INTO orchestration_v2_projection_threads VALUES
+               ('{parent_tid}', 'Parent Lead', 'codex', 'pt-parent', NULL, '2026-12-25T07:00:00Z', '{{}}'),
+               ('{delegate_tid}', 'Clearing Delegate', 'claudeAgent', 'pt-delegate', NULL, '2026-12-25T07:05:00Z', '{{}}');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+               ('pt-parent', '{parent_tid}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"{parent_native_id}\"}}}}'),
+               ('pt-delegate', '{delegate_tid}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"{delegate_native_id}\"}}}}');
+             INSERT INTO orchestration_v2_projection_subagents VALUES
+               ('sa-failed', '{parent_tid}', 'run-1', 'pt-delegate', '{delegate_tid}', 'app-owned', 'failed', '2026-12-25T07:01:00Z', '2026-12-25T07:05:00Z', '2026-12-25T07:05:00Z', 'claudeAgent', NULL, NULL);"
+        ),
+    );
+
+    // Zero Arc ledger or journal writes exist for `delegate_native_id`.
+    // Forward direction: `--session <native_id>` resolves `t3_context.link`.
+    let session_json = json_stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "catchup",
+        "--session",
+        delegate_native_id,
+        "--json",
+    ]));
+    let link = session_json["t3_context"]["link"]
+        .as_str()
+        .expect("catchup --session should resolve t3_context.link");
+    assert_eq!(
+        session_json["t3_context"]["thread_id"], delegate_tid,
+        "{session_json}"
+    );
+    assert_eq!(session_json["t3_context"]["authoritative"], false);
+
+    // Reverse direction: `--thread <link>` exposes the T3-projected native
+    // `(harness, session)` pair as advisory evidence while keeping
+    // `inferred.matched_sessions` empty (zero Arc writes, no inferred authorship).
+    let thread_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["catchup", "--thread", link, "--json"]),
+    );
+    assert_eq!(
+        thread_json["schema"], "arc-catchup-thread/1",
+        "{thread_json}"
+    );
+    assert_eq!(thread_json["t3_context"]["thread_id"], delegate_tid);
+    assert_eq!(thread_json["t3_context"]["authoritative"], false);
+    assert_eq!(
+        thread_json["t3_context"]["native_sessions"],
+        serde_json::json!([{
+            "harness": "claude",
+            "session": delegate_native_id,
+            "role": "thread",
+        }]),
+        "{thread_json}"
+    );
+    assert_eq!(thread_json["inferred"]["authoritative"], false);
+    assert_eq!(thread_json["inferred"]["queried"], true);
+    assert_eq!(
+        thread_json["inferred"]["native_sessions"],
+        serde_json::json!([{
+            "harness": "claude",
+            "session": delegate_native_id,
+            "role": "thread",
+        }]),
+        "{thread_json}"
+    );
+    assert_eq!(
+        thread_json["inferred"]["matched_sessions"],
+        serde_json::json!([]),
+        "{thread_json}"
+    );
+    assert_eq!(
+        thread_json["inferred"]["changes"],
+        serde_json::json!([]),
+        "{thread_json}"
+    );
+
+    let thread_text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["catchup", "--thread", link]),
+    );
+    assert!(
+        thread_text.contains(&format!(
+            "Native sessions (projected, advisory): claude:{delegate_native_id} (thread)"
+        )),
+        "{thread_text}"
+    );
+    assert!(
+        thread_text.contains(&format!(
+            "no Arc ledger or journal writes recorded for projected session(s): claude:{delegate_native_id} (thread)"
+        )),
+        "{thread_text}"
+    );
+    assert!(
+        !thread_text.contains('\u{2014}') && !thread_text.contains('\u{00b7}'),
+        "{thread_text}"
+    );
+
+    // Parent thread with `--with-delegates` also surfaces the zero-write child
+    // delegate's native session alongside its own native session.
+    let parent_json = json_stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "catchup",
+        "--thread",
+        &format!("t3:{parent_tid}"),
+        "--with-delegates",
+        "--json",
+    ]));
+    assert_eq!(
+        parent_json["inferred"]["native_sessions"],
+        serde_json::json!([
+            {
+                "harness": "claude",
+                "session": delegate_native_id,
+                "role": "delegate",
+            },
+            {
+                "harness": "codex",
+                "session": parent_native_id,
+                "role": "thread",
+            }
+        ]),
+        "{parent_json}"
+    );
+    assert_eq!(
+        parent_json["inferred"]["matched_sessions"],
+        serde_json::json!([]),
+        "{parent_json}"
+    );
+}

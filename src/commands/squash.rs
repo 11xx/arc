@@ -49,7 +49,13 @@ pub(super) fn squash_for_snapshot(
     let st = store.state(&change_id)?;
     ensure_patchset_allowed(&st)?;
     let worktree = require_clean_worktree(&ctx.cwd, &st.branch)?;
-    let (base, head, range, count) = branch_range(&ctx.cwd, &st)?;
+    let (base, merge_base, head, range, count) = branch_range(&ctx.cwd, &st)?;
+    let explicit_base = (base != merge_base).then(|| base.clone());
+    let base_label = if explicit_base.is_some() {
+        crate::render::short_sha(&base)
+    } else {
+        st.target_branch.clone()
+    };
     let merges = gitio::git(&ctx.cwd, &["rev-list", "--merges", &range])?;
     if !merges.trim().is_empty() {
         let first = merges.lines().next().unwrap_or_default().trim();
@@ -61,7 +67,7 @@ pub(super) fn squash_for_snapshot(
         );
     }
     if count == 0 {
-        bail!("{} adds no commit to {}", st.branch, st.target_branch);
+        bail!("{} adds no commit to {base_label}", st.branch);
     }
     if count == 1 {
         let existing = gitio::git(&ctx.cwd, &["log", "-1", "--format=%B", &head])?;
@@ -71,7 +77,7 @@ pub(super) fn squash_for_snapshot(
                 &store,
                 &change_id,
                 &transition,
-                None,
+                explicit_base,
                 brief_version,
                 request,
             );
@@ -93,19 +99,28 @@ pub(super) fn squash_for_snapshot(
         );
     }
     let squashed = rewrite_single_commit(&ctx.cwd, &worktree, &st.branch, &base, &head, message)?;
-    println!(
-        "squashed: {count} commits since {} into {squashed} (the tree of {head})",
-        st.target_branch
-    );
-    super::review::snapshot_holding(
+    match super::review::snapshot_holding(
         ctx,
         &store,
         &change_id,
         &transition,
-        None,
+        explicit_base,
         brief_version,
         request,
-    )
+    ) {
+        Ok(patchset_id) => {
+            println!(
+                "squashed: {count} commits since {base_label} into {squashed} (the tree of {head})"
+            );
+            Ok(patchset_id)
+        }
+        Err(error) => {
+            restore_tracked_state(&worktree, &head)?;
+            Err(error).context(
+                "recording the squashed patchset failed; restored the original head, index, and tracked files; untracked files are retained",
+            )
+        }
+    }
 }
 
 fn ensure_patchset_allowed(st: &crate::state::ChangeState) -> Result<()> {
@@ -154,16 +169,17 @@ fn require_clean_worktree(cwd: &Path, branch: &str) -> Result<PathBuf> {
 fn branch_range(
     cwd: &Path,
     st: &crate::state::ChangeState,
-) -> Result<(String, String, String, usize)> {
+) -> Result<(String, String, String, String, usize)> {
     let target_head = gitio::branch_head(cwd, &st.target_branch)?;
     let head = gitio::branch_head(cwd, &st.branch)?;
-    let base = gitio::merge_base(cwd, &target_head, &head)?;
+    let merge_base = gitio::merge_base(cwd, &target_head, &head)?;
+    let base = super::review::stacked_floor_base(cwd, st, &merge_base, &head)?;
     let range = format!("{base}..{head}");
     let count = gitio::git(cwd, &["rev-list", "--count", &range])?
         .trim()
         .parse::<usize>()
         .context("git rev-list --count answered something other than a number")?;
-    Ok((base, head, range, count))
+    Ok((base, merge_base, head, range, count))
 }
 
 fn missing_trailers(cwd: &Path, range: &str, message: &str) -> Result<Vec<String>> {
@@ -364,4 +380,151 @@ fn tree_of(cwd: &std::path::Path, commit: &str) -> Result<String> {
     )?
     .trim()
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Event, Payload};
+    use chrono::Utc;
+
+    fn init_repo(dir: &Path) {
+        gitio::git(dir, &["init", "-q", "-b", "master"]).unwrap();
+        gitio::git(dir, &["config", "user.name", "Test"]).unwrap();
+        gitio::git(dir, &["config", "user.email", "test@example.com"]).unwrap();
+    }
+
+    fn commit_file(dir: &Path, name: &str, body: &str, msg: &str) -> String {
+        fs::write(dir.join(name), body).unwrap();
+        gitio::git(dir, &["add", name]).unwrap();
+        gitio::git(dir, &["commit", "-q", "-m", msg]).unwrap();
+        gitio::git(dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    fn state_with_base(
+        branch: &str,
+        base: &str,
+        latest_ps_base: Option<(&str, &str)>,
+    ) -> crate::state::ChangeState {
+        let make_event = |payload: Payload| Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id: crate::ids::new_identifier(),
+            repository_id: "repo".to_string(),
+            change_id: "chg-child".to_string(),
+            created_at: Utc::now(),
+            actor: "Test <test@example.com>".to_string(),
+            actor_source: Some(crate::model::ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            harness: None,
+            session: None,
+            model: None,
+            model_provenance: Default::default(),
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            payload,
+        };
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "child",
+            "title": "Child",
+            "profile": "default",
+            "target_branch": "master",
+            "branch": branch,
+            "base": base,
+        }))
+        .unwrap();
+        let mut events = vec![make_event(opened)];
+        if let Some((ps_base, ps_head)) = latest_ps_base {
+            let ps: Payload = serde_json::from_value(serde_json::json!({
+                "event_type": "patchset-added",
+                "patchset_id": "ps-01",
+                "base": ps_base,
+                "head": ps_head,
+            }))
+            .unwrap();
+            events.push(make_event(ps));
+        }
+        crate::state::reduce(&events).unwrap()
+    }
+
+    #[test]
+    fn branch_range_preserves_stacked_opening_and_rebased_parent_base() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let master = commit_file(dir.path(), "base.txt", "base\n", "chore: root");
+
+        // Parent branch adds two commits above master.
+        gitio::git(dir.path(), &["checkout", "-q", "-b", "arc/parent"]).unwrap();
+        let _parent_c1 = commit_file(dir.path(), "p1.txt", "p1\n", "feat: parent 1");
+        let parent_head = commit_file(dir.path(), "p2.txt", "p2\n", "feat: parent 2");
+
+        // Stacked child branch adds two commits above parent_head.
+        gitio::git(dir.path(), &["checkout", "-q", "-b", "arc/child"]).unwrap();
+        let _child_c1 = commit_file(dir.path(), "c1.txt", "c1\n", "feat: child 1");
+        let child_head = commit_file(dir.path(), "c2.txt", "c2\n", "feat: child 2");
+
+        // 1. Stacked opening base (`st.base == parent_head`) must be preserved as
+        // the squash floor rather than flattening back to `master`.
+        let st_open = state_with_base("arc/child", &parent_head, None);
+        let (base, merge_base, head, range, count) = branch_range(dir.path(), &st_open).unwrap();
+        assert_eq!(merge_base, master);
+        assert_eq!(base, parent_head);
+        assert_eq!(head, child_head);
+        assert_eq!(range, format!("{parent_head}..{child_head}"));
+        assert_eq!(count, 2);
+
+        // Squashing with that base collapses only the 2 child commits and keeps
+        // both parent commits intact below it.
+        let squashed = rewrite_single_commit(
+            dir.path(),
+            dir.path(),
+            "arc/child",
+            &base,
+            &head,
+            "feat: child combined",
+        )
+        .unwrap();
+        let parent_of_squashed = gitio::git(dir.path(), &["rev-parse", &format!("{squashed}^")])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(parent_of_squashed, parent_head);
+        assert_eq!(
+            gitio::git(
+                dir.path(),
+                &["rev-list", "--count", &format!("{master}..{squashed}")]
+            )
+            .unwrap()
+            .trim(),
+            "3"
+        );
+
+        // 2. When a child was stacked-rebased onto a newer parent commit recorded
+        // on `latest_patchset.base`, that newer floor takes precedence over the
+        // older opening `st.base`.
+        let st_rebased = state_with_base("arc/child", &master, Some((&parent_head, &squashed)));
+        let (rebased_base, _, _, _, rebased_count) = branch_range(dir.path(), &st_rebased).unwrap();
+        assert_eq!(rebased_base, parent_head);
+        assert_eq!(rebased_count, 1);
+
+        // 3. Non-stacked change (opened at master) uses master as base.
+        gitio::git(dir.path(), &["checkout", "-q", "-b", "arc/plain", "master"]).unwrap();
+        let _plain_c1 = commit_file(dir.path(), "a.txt", "a\n", "feat: plain 1");
+        let plain_head = commit_file(dir.path(), "b.txt", "b\n", "feat: plain 2");
+        let st_plain = state_with_base("arc/plain", &master, None);
+        let (plain_base, plain_mb, plain_h, _, plain_count) =
+            branch_range(dir.path(), &st_plain).unwrap();
+        assert_eq!(plain_base, master);
+        assert_eq!(plain_mb, master);
+        assert_eq!(plain_h, plain_head);
+        assert_eq!(plain_count, 2);
+    }
 }

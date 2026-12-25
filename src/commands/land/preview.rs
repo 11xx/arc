@@ -101,7 +101,7 @@ struct Repository {
     #[serde(skip)]
     observed: Value,
     #[serde(skip)]
-    projection: Vec<Vec<String>>,
+    projection: Vec<BTreeMap<String, Vec<String>>>,
     #[serde(skip)]
     evidence: Vec<BTreeMap<String, String>>,
 }

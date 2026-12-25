@@ -478,6 +478,16 @@ struct RepoBindings {
     single_unbound_by_change: BTreeMap<String, Option<String>>,
 }
 
+fn open_ledger_at(cfg: &crate::config::Config, anchor: &Path) -> Result<Option<Store>> {
+    if !anchor.is_dir() {
+        return Ok(None);
+    }
+    Ok(crate::registry::ledger_at(cfg, anchor)?
+        .map(|root| Store::open_at_for(&root, anchor))
+        .transpose()?
+        .flatten())
+}
+
 impl Ledger {
     /// The ledger of the checkout `ctx` stands in.
     pub(crate) fn local(ctx: &Ctx) -> Self {
@@ -495,14 +505,8 @@ impl Ledger {
     pub(crate) fn at(anchor: &Path) -> Self {
         let path = anchor.to_path_buf();
         Self::new(anchor, Some(anchor.to_path_buf()), move || {
-            if !path.is_dir() {
-                return Ok(None);
-            }
             let cfg = crate::config::load()?;
-            Ok(crate::registry::ledger_at(&cfg, &path)?
-                .map(|root| Store::open_at(&root))
-                .transpose()?
-                .flatten())
+            open_ledger_at(&cfg, &path)
         })
     }
 
@@ -2260,5 +2264,54 @@ mod tests {
         let beta = series_of(&beta_dir, None, Some((&registry, "shared")), now).unwrap();
         assert_eq!(alpha[0].title, "Alpha");
         assert_eq!(beta[0].title, "Beta");
+    }
+
+    #[test]
+    fn open_ledger_at_uses_anchor_operator_policy_and_clearance_under_data_root() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let data_root = root.path().join("data-root");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::gitio::git(&repo, &["init", "-q", "-b", "master"]).unwrap();
+        let common = crate::gitio::common_dir(&repo).unwrap();
+        let op_dir = common.join("arc");
+        std::fs::create_dir_all(&op_dir).unwrap();
+        let op_policy = op_dir.join("operator-policy.toml");
+        std::fs::write(&op_policy, "[policy]\nreview_clearance = \"assessed\"\n").unwrap();
+
+        let cfg = crate::config::Config {
+            sandbox: None,
+            ai_home: root.path().join("ai"),
+            config_path: root.path().join("config.toml"),
+            worktrees_dir: root.path().join("worktrees"),
+            data_root: Some(data_root.clone()),
+            journal_dirs: BTreeMap::new(),
+            journal_auto_log: false,
+            identity_detect: false,
+            provenance_git_identity: crate::config::GitIdentityMode::PerActor,
+            intake: BTreeMap::new(),
+        };
+        let store_root = Store::root_for_common_dir(&cfg, &common);
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(
+            store_root.join("config.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "repository_id": "repo-data-root",
+                "created_at": "2026-12-25T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = open_ledger_at(&cfg, &repo).unwrap().unwrap();
+        assert_eq!(
+            store.operator_policy_path.as_deref(),
+            Some(op_policy.as_path())
+        );
+        assert_eq!(
+            store.review_clearance,
+            crate::policy::ReviewClearance::Assessed
+        );
     }
 }

@@ -100,6 +100,8 @@ pub fn hook_run(ctx: &Ctx, name: &str, args: &[String]) -> i32 {
 
 /// The open change whose branch is currently checked out, if any; falls back
 /// to a closed change on the branch so post-commit can warn about it.
+/// Unreadable changes are logged and skipped so one corrupt change cannot break
+/// hooks for healthy branches.
 fn change_for_branch(ctx: &Ctx, store: &Store) -> Result<Option<ChangeState>> {
     let Some(branch) = gitio::current_branch(&ctx.cwd)? else {
         return Ok(None);
@@ -107,7 +109,13 @@ fn change_for_branch(ctx: &Ctx, store: &Store) -> Result<Option<ChangeState>> {
     let mut closed_match = None;
     let read = store.read()?;
     for change_id in read.change_ids()? {
-        let state = read.state(&change_id)?;
+        let state = match read.state(&change_id) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("warning: unreadable change {change_id}: {error:#}");
+                continue;
+            }
+        };
         if state.branch != branch {
             continue;
         }
@@ -155,10 +163,112 @@ fn post_commit(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Git passes `$2` as the commit message source to `prepare-commit-msg`:
+/// `"merge"`, `"squash"`, and `"commit"` (`-c`/`-C`/`--amend`) carry existing
+/// or synthetic commit messages that must not be rewritten by the hook, while
+/// interactive commits (absent/`""`), `"template"`, and `"message"` (`-m`/`-F`)
+/// receive the branch's `Arc-Change` trailer.
+fn should_skip_commit_source(source: Option<&str>) -> bool {
+    matches!(source, Some("merge" | "squash" | "commit"))
+}
+
+fn is_scissors_line(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let Some((left, right)) = rest.split_once(">8") else {
+        return false;
+    };
+    let is_dashes = |part: &str| {
+        let mut dashes = 0usize;
+        for ch in part.chars() {
+            if ch == '-' {
+                dashes += 1;
+            } else if !ch.is_ascii_whitespace() {
+                return false;
+            }
+        }
+        dashes >= 4
+    };
+    is_dashes(left) && is_dashes(right)
+}
+
+/// Insert `trailer` into a `COMMIT_EDITMSG` body above Git's trailing `#`
+/// comment block and `# ------------------------ >8 ------------------------`
+/// scissors line, using the canonical trailer block layout.
+fn insert_commit_msg_trailer(body: &str, trailer: &str) -> String {
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for segment in body.split_inclusive('\n') {
+        let end = offset + segment.len();
+        lines.push((offset, end, segment));
+        offset = end;
+    }
+
+    let scissors_idx = lines
+        .iter()
+        .position(|&(_, _, text)| is_scissors_line(text));
+    let before_scissors_lines = match scissors_idx {
+        Some(idx) => &lines[..idx],
+        None => &lines[..],
+    };
+    let scissors_offset = scissors_idx
+        .map(|idx| lines[idx].0)
+        .unwrap_or_else(|| body.len());
+
+    if before_scissors_lines
+        .iter()
+        .any(|&(_, _, text)| !text.starts_with('#') && text.trim() == trailer)
+    {
+        return body.to_string();
+    }
+
+    let last_content_idx = before_scissors_lines
+        .iter()
+        .rposition(|&(_, _, text)| !text.trim().is_empty() && !text.starts_with('#'));
+
+    match last_content_idx {
+        Some(content_idx) => {
+            let editable_end = before_scissors_lines[content_idx].1;
+            let first_trailing_comment_offset = before_scissors_lines[content_idx + 1..]
+                .iter()
+                .find(|&&(_, _, text)| text.starts_with('#'))
+                .map(|&(start, _, _)| start)
+                .unwrap_or(scissors_offset);
+            let tail = &body[first_trailing_comment_offset..];
+            let mut edited = String::from_utf8_lossy(&crate::trailers::edit(
+                &body.as_bytes()[..editable_end],
+                &[],
+                &[trailer.to_string()],
+            ))
+            .into_owned();
+            if !edited.ends_with('\n') {
+                edited.push('\n');
+            }
+            edited.push_str(tail);
+            edited
+        }
+        None => {
+            let first_comment_offset = before_scissors_lines
+                .iter()
+                .find(|&&(_, _, text)| text.starts_with('#'))
+                .map(|&(start, _, _)| start)
+                .unwrap_or(scissors_offset);
+            let tail = &body[first_comment_offset..];
+            format!("\n\n{trailer}\n{tail}")
+        }
+    }
+}
+
 fn prepare_commit_msg(ctx: &Ctx, args: &[String]) -> Result<()> {
     let Some(path) = args.first() else {
         return Ok(());
     };
+    let source = args.get(1).map(String::as_str);
+    if should_skip_commit_source(source) {
+        return Ok(());
+    }
     let store = ctx.store()?;
     let Some(state) = change_for_branch(ctx, &store)? else {
         return Ok(());
@@ -170,15 +280,10 @@ fn prepare_commit_msg(ctx: &Ctx, args: &[String]) -> Result<()> {
         return Ok(());
     };
     let trailer = format!("Arc-Change: {}", state.change_id);
-    if body.lines().any(|line| line.trim() == trailer) {
+    let updated = insert_commit_msg_trailer(&body, &trailer);
+    if updated == body {
         return Ok(());
     }
-    let mut updated = body;
-    if !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(&trailer);
-    updated.push('\n');
     std::fs::write(path, updated).with_context(|| format!("cannot write {path}"))?;
     Ok(())
 }
@@ -248,4 +353,78 @@ pub fn query_commit(ctx: &Ctx, sha: &str, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_source_skips_merge_squash_and_commit_but_keeps_interactive_template_and_message() {
+        assert!(should_skip_commit_source(Some("merge")));
+        assert!(should_skip_commit_source(Some("squash")));
+        assert!(should_skip_commit_source(Some("commit")));
+        assert!(!should_skip_commit_source(None));
+        assert!(!should_skip_commit_source(Some("")));
+        assert!(!should_skip_commit_source(Some("message")));
+        assert!(!should_skip_commit_source(Some("template")));
+    }
+
+    #[test]
+    fn insert_commit_msg_trailer_places_trailer_above_comments_and_scissors() {
+        let trailer = "Arc-Change: chg-123";
+
+        // 1. Plain `git commit -m` subject gets separated by a blank line.
+        assert_eq!(
+            insert_commit_msg_trailer("feat: work\n", trailer),
+            "feat: work\n\nArc-Change: chg-123\n"
+        );
+
+        // 2. Existing trailer block gains the trailer in the same block.
+        assert_eq!(
+            insert_commit_msg_trailer("feat: work\n\nSigned-off-by: Alice <a@b.com>\n", trailer),
+            "feat: work\n\nSigned-off-by: Alice <a@b.com>\nArc-Change: chg-123\n"
+        );
+
+        // 3. Interactive `git commit -v` message with `#` comments and scissors.
+        let verbose = "\n# Please enter the commit message for your changes.\n\
+# ------------------------ >8 ------------------------\n\
+# Do not modify or remove the line above.\n\
+diff --git a/a.rs b/a.rs\n\
++Arc-Change: chg-123\n";
+        let out_verbose = insert_commit_msg_trailer(verbose, trailer);
+        let trailer_pos = out_verbose.find("Arc-Change: chg-123").unwrap();
+        let comment_pos = out_verbose.find("# Please enter").unwrap();
+        let scissors_pos = out_verbose
+            .find("# ------------------------ >8 ------------------------")
+            .unwrap();
+        assert!(trailer_pos < comment_pos, "{out_verbose}");
+        assert!(comment_pos < scissors_pos, "{out_verbose}");
+
+        // 4. Subject followed by `#` comments and scissors keeps trailer above both.
+        let with_subject_and_scissors = "feat: work\n\n# On branch arc/feat\n\
+# ------------------------ >8 ------------------------\n\
+diff --git a/a.rs b/a.rs\n";
+        assert_eq!(
+            insert_commit_msg_trailer(with_subject_and_scissors, trailer),
+            "feat: work\n\nArc-Change: chg-123\n# On branch arc/feat\n\
+# ------------------------ >8 ------------------------\n\
+diff --git a/a.rs b/a.rs\n"
+        );
+
+        // 5. Already present above scissors is idempotent.
+        let already = "feat: work\n\nArc-Change: chg-123\n# On branch arc/feat\n";
+        assert_eq!(insert_commit_msg_trailer(already, trailer), already);
+
+        // 6. Comment inside body followed by text and scissors places trailer after body text.
+        let inline_comment = "feat: work\n# note\nmore body\n\
+# ------------------------ >8 ------------------------\n\
+diff --git a/a.rs b/a.rs\n";
+        assert_eq!(
+            insert_commit_msg_trailer(inline_comment, trailer),
+            "feat: work\n# note\nmore body\n\nArc-Change: chg-123\n\
+# ------------------------ >8 ------------------------\n\
+diff --git a/a.rs b/a.rs\n"
+        );
+    }
 }

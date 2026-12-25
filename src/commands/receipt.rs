@@ -343,10 +343,39 @@ fn item_key(kind: ItemKind, subject: &serde_json::Value, issued_at: &str) -> Str
     format!("rk-{}", &hex::encode(hash.finalize())[..32])
 }
 
+/// Monotonic nanosecond RFC 3339 issue timestamp so two templates generated
+/// within the same second never collide on `item_key`.
+fn next_issued_at() -> String {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_ISSUED_NANOS: AtomicI64 = AtomicI64::new(0);
+    let now = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_micros().saturating_mul(1_000));
+    let mut prev = LAST_ISSUED_NANOS.load(Ordering::Relaxed);
+    let chosen = loop {
+        let next = if now > prev {
+            now
+        } else {
+            prev.saturating_add(1)
+        };
+        match LAST_ISSUED_NANOS.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break next,
+            Err(actual) => prev = actual,
+        }
+    };
+    chrono::DateTime::from_timestamp_nanos(chosen)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
 /// Print an `arc-review-receipt/1` template with one item per change.
 pub fn template(ctx: &Ctx, kind: ItemKind, references: &[String]) -> Result<()> {
     let store = ctx.store()?;
-    let issued_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let issued_at = next_issued_at();
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
     for reference in references {
@@ -836,6 +865,19 @@ impl ItemGuard {
 }
 
 fn check_verdict_subject(subject: &VerdictSubject, st: &ChangeState) -> Result<()> {
+    if let Some(closure) = &st.closure {
+        return Err(refuse(
+            "subject-mismatch",
+            format!(
+                "change {} is {}; a verdict item needs an open change",
+                st.change_id,
+                serde_json::to_value(closure.outcome)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "closed".to_string())
+            ),
+        ));
+    }
     let Some(patchset) = st.patchsets.iter().find(|p| p.id == subject.patchset) else {
         return Err(refuse(
             "subject-mismatch",
@@ -888,6 +930,18 @@ fn check_verdict_subject(subject: &VerdictSubject, st: &ChangeState) -> Result<(
                 subject.brief_digest.as_deref().unwrap_or("none")
             ),
         ));
+    }
+    if let Some(latest) = st.latest_patchset() {
+        if latest.id != subject.patchset {
+            return Err(refuse(
+                "subject-mismatch",
+                format!(
+                    "{} has moved to patchset {}; the item was issued against stale patchset {}; \
+                     issue a fresh template",
+                    st.change_id, latest.id, subject.patchset
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -1915,5 +1969,134 @@ mod tests {
             "a0000000-0000-4000-1000-000000000001"
         ));
         assert!(!full_native_session("hermes", uuid));
+    }
+
+    fn receipt_test_event(payload: Payload) -> Event {
+        Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id: crate::ids::new_identifier(),
+            repository_id: "repo-1".to_string(),
+            change_id: "chg-r1".to_string(),
+            created_at: chrono::Utc::now(),
+            actor: "Lead <lead@example.com>".to_string(),
+            actor_source: Some(crate::model::ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            harness: None,
+            session: None,
+            model: None,
+            model_provenance: Default::default(),
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            payload,
+        }
+    }
+
+    #[test]
+    fn check_verdict_subject_refuses_stale_patchset_and_closed_change() {
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "receipt-stale",
+            "title": "Receipt stale",
+            "profile": "default",
+            "target_branch": "master",
+            "branch": "arc/receipt-stale",
+            "base": "base-0",
+        }))
+        .unwrap();
+        let ps1: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-01",
+            "base": "base-0",
+            "head": "head-1",
+        }))
+        .unwrap();
+        let st_ps1 = crate::state::reduce(&[
+            receipt_test_event(opened.clone()),
+            receipt_test_event(ps1.clone()),
+        ])
+        .unwrap();
+        let subject_ps1 = verdict_subject("repo-1", &st_ps1).unwrap();
+        assert!(check_verdict_subject(&subject_ps1, &st_ps1).is_ok());
+
+        // Snapshotting ps-02 at a new head makes ps-01's template stale.
+        let ps2: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-02",
+            "base": "base-0",
+            "head": "head-2",
+        }))
+        .unwrap();
+        let st_ps2 = crate::state::reduce(&[
+            receipt_test_event(opened.clone()),
+            receipt_test_event(ps1.clone()),
+            receipt_test_event(ps2),
+        ])
+        .unwrap();
+        let err = check_verdict_subject(&subject_ps1, &st_ps2).unwrap_err();
+        let refusal = err.downcast_ref::<ItemRefusal>().unwrap();
+        assert_eq!(refusal.code, "subject-mismatch");
+        assert!(refusal.message.contains("ps-02") && refusal.message.contains("ps-01"));
+
+        // Snapshotting ps-02 at the same head preserves `ambiguous-head`.
+        let ps2_same_head: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-02",
+            "base": "base-0",
+            "head": "head-1",
+        }))
+        .unwrap();
+        let st_ambiguous = crate::state::reduce(&[
+            receipt_test_event(opened.clone()),
+            receipt_test_event(ps1.clone()),
+            receipt_test_event(ps2_same_head),
+        ])
+        .unwrap();
+        let err = check_verdict_subject(&subject_ps1, &st_ambiguous).unwrap_err();
+        let refusal = err.downcast_ref::<ItemRefusal>().unwrap();
+        assert_eq!(refusal.code, "ambiguous-head");
+
+        // Closing the change after template issue refuses the verdict subject.
+        let closed: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-closed",
+            "outcome": "integrated",
+            "integrated_commit": "head-1",
+        }))
+        .unwrap();
+        let st_closed = crate::state::reduce(&[
+            receipt_test_event(opened),
+            receipt_test_event(ps1),
+            receipt_test_event(closed),
+        ])
+        .unwrap();
+        let err = check_verdict_subject(&subject_ps1, &st_closed).unwrap_err();
+        let refusal = err.downcast_ref::<ItemRefusal>().unwrap();
+        assert_eq!(refusal.code, "subject-mismatch");
+        assert!(refusal.message.contains("integrated"));
+    }
+
+    #[test]
+    fn same_second_templates_receive_distinct_item_keys() {
+        let subject = serde_json::json!({
+            "origin": "repo-1",
+            "change": "chg-r1",
+            "patchset": "ps-01",
+            "base": "base-0",
+            "head": "head-1",
+            "brief_digest": null,
+            "frontier": {"verdicts": [], "findings": [], "dispositions": []},
+        });
+        let t1 = next_issued_at();
+        let t2 = next_issued_at();
+        assert_ne!(t1, t2);
+        let k1 = item_key(ItemKind::Verdict, &subject, &t1);
+        let k2 = item_key(ItemKind::Verdict, &subject, &t2);
+        assert_ne!(k1, k2);
+        assert!(chrono::DateTime::parse_from_rfc3339(&t1).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&t2).is_ok());
     }
 }

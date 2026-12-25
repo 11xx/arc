@@ -266,16 +266,93 @@ pub(super) fn report(scope: WorkspaceScope, show_retired: bool, json: bool) -> R
     Ok(if output.collection.failed == 0 { 0 } else { 16 })
 }
 
-fn project_report(
+fn open_project_store(
     cfg: &crate::config::Config,
     project: &crate::registry::Project,
     anchor: &Path,
-) -> Result<gate_reports::GateReport> {
+) -> Result<Option<Store>> {
     // A failed registry ledger lookup must not turn unreadable evidence into no runs.
     let ledger = match &project.ledger {
         Some(root) => Some(root.clone()),
         None => crate::registry::ledger_at(cfg, anchor)?,
     };
-    let store = ledger.as_deref().map(Store::open_at).transpose()?.flatten();
+    ledger
+        .as_deref()
+        .map(|root| Store::open_at_for(root, anchor))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn project_report(
+    cfg: &crate::config::Config,
+    project: &crate::registry::Project,
+    anchor: &Path,
+) -> Result<gate_reports::GateReport> {
+    let store = open_project_store(cfg, project, anchor)?;
     gate_reports::collect(anchor, store.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn open_project_store_uses_anchor_operator_policy_and_clearance_under_data_root() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let data_root = root.path().join("data-root");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::gitio::git(&repo, &["init", "-q", "-b", "master"]).unwrap();
+        let common = crate::gitio::common_dir(&repo).unwrap();
+        let op_dir = common.join("arc");
+        std::fs::create_dir_all(&op_dir).unwrap();
+        let op_policy = op_dir.join("operator-policy.toml");
+        std::fs::write(&op_policy, "[policy]\nreview_clearance = \"assessed\"\n").unwrap();
+
+        let cfg = crate::config::Config {
+            sandbox: None,
+            ai_home: root.path().join("ai"),
+            config_path: root.path().join("config.toml"),
+            worktrees_dir: root.path().join("worktrees"),
+            data_root: Some(data_root),
+            journal_dirs: BTreeMap::new(),
+            journal_auto_log: false,
+            identity_detect: false,
+            provenance_git_identity: crate::config::GitIdentityMode::PerActor,
+            intake: BTreeMap::new(),
+        };
+        let store_root = Store::root_for_common_dir(&cfg, &common);
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(
+            store_root.join("config.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "repository_id": "repo-gates-data-root",
+                "created_at": "2026-12-25T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let project = crate::registry::Project {
+            slug: "repo".to_string(),
+            journal_dir: root.path().join("journal"),
+            anchor: Some(repo.clone()),
+            anchor_source: crate::registry::AnchorSource::Binding,
+            reachable: true,
+            ledger: Some(store_root),
+            ledger_root: None,
+            retired: None,
+        };
+        let store = open_project_store(&cfg, &project, &repo).unwrap().unwrap();
+        assert_eq!(
+            store.operator_policy_path.as_deref(),
+            Some(op_policy.as_path())
+        );
+        assert_eq!(
+            store.review_clearance,
+            crate::policy::ReviewClearance::Assessed
+        );
+    }
 }

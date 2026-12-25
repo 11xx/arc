@@ -2783,6 +2783,7 @@ struct ThreadInferredSection {
     authoritative: bool,
     include_delegates: bool,
     queried: bool,
+    native_sessions: Vec<ThreadMatchedSession>,
     matched_sessions: Vec<ThreadMatchedSession>,
     changes: Vec<ThreadChangeMatch>,
     artifacts: Vec<ThreadJournalMatch>,
@@ -3121,6 +3122,15 @@ pub(crate) fn catchup_thread(
         }
     }
 
+    let projected_native_sessions: Vec<ThreadMatchedSession> = session_roles
+        .iter()
+        .map(|((harness, session), &role)| ThreadMatchedSession {
+            harness: harness.clone(),
+            session: session.clone(),
+            role,
+        })
+        .collect();
+
     let output = ThreadCatchupOutput {
         schema: "arc-catchup-thread/1",
         thread: ThreadRefInfo {
@@ -3147,6 +3157,7 @@ pub(crate) fn catchup_thread(
             authoritative: false,
             include_delegates: with_delegates,
             queried: projection.is_some(),
+            native_sessions: projected_native_sessions,
             matched_sessions: inferred_matched_sessions.into_iter().collect(),
             changes: inferred_changes,
             artifacts: inferred_artifacts.into_values().collect(),
@@ -3163,24 +3174,27 @@ pub(crate) fn catchup_thread(
     Ok(0)
 }
 
-fn render_catchup_thread(output: &ThreadCatchupOutput) {
-    println!("thread: {}", output.thread.input);
+fn format_catchup_thread(output: &ThreadCatchupOutput) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "thread: {}", output.thread.input);
     if let Some(note) = &output.note {
-        println!("note: {note}");
+        let _ = writeln!(out, "note: {note}");
     }
     if let Some(ctx) = &output.t3_context {
-        println!("t3 context (advisory, {}):", ctx.basis);
+        let _ = writeln!(out, "t3 context (advisory, {}):", ctx.basis);
         for line in ctx.render_lines() {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
 
-    println!("declared ({}):", output.declared.changes.len());
+    let _ = writeln!(out, "declared ({}):", output.declared.changes.len());
     if output.declared.changes.is_empty() {
-        println!("  (none)");
+        let _ = writeln!(out, "  (none)");
     } else {
         for ch in &output.declared.changes {
-            println!(
+            let _ = writeln!(
+                out,
                 "  change {} [{}] {} ({})",
                 ch.change_id, ch.status, ch.title, ch.branch
             );
@@ -3191,27 +3205,28 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
         + output.recorded.artifacts.len()
         + output.recorded.workbenches.len()
         + output.recorded.progress_series.len();
-    println!("recorded ({recorded_total}):");
+    let _ = writeln!(out, "recorded ({recorded_total}):");
     if recorded_total == 0 {
-        println!("  (none)");
+        let _ = writeln!(out, "  (none)");
     } else {
         for ch in &output.recorded.changes {
-            println!(
+            let _ = writeln!(
+                out,
                 "  change {} [{}] {} ({})",
                 ch.change_id, ch.status, ch.title, ch.branch
             );
         }
         for item in &output.recorded.artifacts {
             let title = item.title.as_deref().unwrap_or("");
-            println!("  artifact {}  {title}", item.id);
+            let _ = writeln!(out, "  artifact {}  {title}", item.id);
         }
         for item in &output.recorded.workbenches {
             let title = item.title.as_deref().unwrap_or("");
-            println!("  workbench {}  {title}", item.id);
+            let _ = writeln!(out, "  workbench {}  {title}", item.id);
         }
         for item in &output.recorded.progress_series {
             let title = item.title.as_deref().unwrap_or("");
-            println!("  series {}  {title}", item.id);
+            let _ = writeln!(out, "  series {}  {title}", item.id);
         }
     }
 
@@ -3219,14 +3234,32 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
         + output.inferred.artifacts.len()
         + output.inferred.workbenches.len()
         + output.inferred.progress_series.len();
-    println!(
+    let _ = writeln!(
+        out,
         "inferred ({inferred_total}, advisory, {}, authoritative: false):",
         output.inferred.basis
     );
     if !output.inferred.queried {
-        println!("  (not queried)");
+        let _ = writeln!(out, "  (not queried)");
     } else if inferred_total == 0 {
-        println!("  (none)");
+        if output.inferred.native_sessions.is_empty() {
+            let _ = writeln!(
+                out,
+                "  (none; no T3 native sessions projected for this thread)"
+            );
+        } else {
+            let projected = output
+                .inferred
+                .native_sessions
+                .iter()
+                .map(|s| format!("{}:{} ({})", s.harness, s.session, s.role))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "  (no Arc ledger or journal writes recorded for projected session(s): {projected})"
+            );
+        }
     } else {
         for ch in &output.inferred.changes {
             let via = ch
@@ -3235,7 +3268,8 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
                 .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!(
+            let _ = writeln!(
+                out,
                 "  change {} [{}] {} ({}) via {via}",
                 ch.change_id, ch.status, ch.title, ch.branch
             );
@@ -3248,7 +3282,7 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
                 .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!("  artifact {}  {title} via {via}", item.id);
+            let _ = writeln!(out, "  artifact {}  {title} via {via}", item.id);
         }
         for item in &output.inferred.workbenches {
             let title = item.title.as_deref().unwrap_or("");
@@ -3258,7 +3292,7 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
                 .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!("  workbench {}  {title} via {via}", item.id);
+            let _ = writeln!(out, "  workbench {}  {title} via {via}", item.id);
         }
         for item in &output.inferred.progress_series {
             let title = item.title.as_deref().unwrap_or("");
@@ -3268,9 +3302,28 @@ fn render_catchup_thread(output: &ThreadCatchupOutput) {
                 .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!("  series {}  {title} via {via}", item.id);
+            let _ = writeln!(out, "  series {}  {title} via {via}", item.id);
+        }
+        let unmatched: Vec<String> = output
+            .inferred
+            .native_sessions
+            .iter()
+            .filter(|s| !output.inferred.matched_sessions.contains(s))
+            .map(|s| format!("{}:{} ({})", s.harness, s.session, s.role))
+            .collect();
+        if !unmatched.is_empty() {
+            let _ = writeln!(
+                out,
+                "  projected session(s) with no Arc ledger or journal writes: {}",
+                unmatched.join(", ")
+            );
         }
     }
+    out
+}
+
+fn render_catchup_thread(output: &ThreadCatchupOutput) {
+    print!("{}", format_catchup_thread(output));
 }
 
 #[cfg(test)]
@@ -3388,5 +3441,90 @@ mod tests {
         sort_sibling_activity_rows(&mut rows);
         let order: Vec<&str> = rows.iter().map(|r| r.project.as_str()).collect();
         assert_eq!(order, vec!["rotulus", "handoff-only", "busy-other"]);
+    }
+
+    #[test]
+    fn format_catchup_thread_distinguishes_projected_native_sessions_without_arc_writes() {
+        let output = ThreadCatchupOutput {
+            schema: "arc-catchup-thread/1",
+            thread: ThreadRefInfo {
+                input: "t3-thread://v2/env-1/delegate-t".to_string(),
+                thread_id: "delegate-t".to_string(),
+                environment_id: Some("env-1".to_string()),
+                env_matches_local: true,
+                with_delegates: false,
+                remote_only: false,
+            },
+            t3_context: Some(crate::host::t3::T3ThreadContext {
+                basis: "t3-projection",
+                authoritative: false,
+                thread_id: "delegate-t".to_string(),
+                environment_id: Some("env-1".to_string()),
+                link: "t3-thread://v2/env-1/delegate-t".to_string(),
+                title: Some("Clearing Delegate".to_string()),
+                branch: None,
+                worktree_path: None,
+                delegate_counts: None,
+                native_sessions: vec![crate::host::t3::T3NativeSession {
+                    harness: "claude".to_string(),
+                    session: "ae74cc12-04b8-4eae-8024-66843a24e2c9".to_string(),
+                    role: "thread",
+                }],
+                drill_down_command: "tapes exchange --delegates t3-thread://v2/env-1/delegate-t"
+                    .to_string(),
+            }),
+            note: None,
+            declared: ThreadDeclaredSection::default(),
+            recorded: ThreadRecordedSection::default(),
+            inferred: ThreadInferredSection {
+                basis: "t3-projection",
+                authoritative: false,
+                include_delegates: false,
+                queried: true,
+                native_sessions: vec![ThreadMatchedSession {
+                    harness: "claude".to_string(),
+                    session: "ae74cc12-04b8-4eae-8024-66843a24e2c9".to_string(),
+                    role: "thread",
+                }],
+                matched_sessions: Vec::new(),
+                changes: Vec::new(),
+                artifacts: Vec::new(),
+                workbenches: Vec::new(),
+                progress_series: Vec::new(),
+            },
+        };
+
+        let text = format_catchup_thread(&output);
+        assert!(
+            text.contains(
+                "Native sessions (projected, advisory): claude:ae74cc12-04b8-4eae-8024-66843a24e2c9 (thread)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "no Arc ledger or journal writes recorded for projected session(s): claude:ae74cc12-04b8-4eae-8024-66843a24e2c9 (thread)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains('\u{2014}') && !text.contains('\u{00b7}'));
+
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(json["t3_context"]["authoritative"], false);
+        assert_eq!(
+            json["t3_context"]["native_sessions"],
+            serde_json::json!([{
+                "harness": "claude",
+                "session": "ae74cc12-04b8-4eae-8024-66843a24e2c9",
+                "role": "thread",
+            }])
+        );
+        assert_eq!(json["inferred"]["authoritative"], false);
+        assert_eq!(json["inferred"]["queried"], true);
+        assert_eq!(
+            json["inferred"]["native_sessions"],
+            json["t3_context"]["native_sessions"]
+        );
+        assert_eq!(json["inferred"]["matched_sessions"], serde_json::json!([]));
     }
 }

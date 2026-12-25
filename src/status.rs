@@ -981,6 +981,7 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
         .collect();
 
     let mut modified_text_entries = Vec::new();
+    let mut first_unverified: Option<FixSurvival> = None;
     for entry in &fix_entries {
         let Some(&(head_mode, head_oid)) = head_by_path.get(entry.path.as_slice()) else {
             // Tree entry at `head` is identical to `fix_commit`.
@@ -998,6 +999,58 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
             let by = find_entry_rollback_commit(cwd, fix_commit, head, entry, true);
             return FixSurvival::Reverted { by };
         }
+        // A regular file modified or added by the fix cannot be verified to
+        // survive if a later commit deleted it or replaced it with a non-regular
+        // entry (for example a symlink or gitlink). Note that deleting a newly
+        // added file already returned `Reverted` via the exact rollback check.
+        if is_regular_blob_mode(&entry.new_mode) && !is_regular_blob_mode(head_mode) {
+            if first_unverified.is_none() {
+                let by = find_entry_predicate_commit(cwd, fix_commit, head, entry, |mode, _| {
+                    !is_regular_blob_mode(mode)
+                });
+                first_unverified = Some(FixSurvival::Unverified { by });
+            }
+            continue;
+        }
+        // A file deleted by the fix cannot be verified to survive if a later
+        // commit restored a path entry there with modified content.
+        if entry.old_mode != "000000" && entry.new_mode == "000000" && head_mode != "000000" {
+            if first_unverified.is_none() {
+                let by = find_entry_predicate_commit(cwd, fix_commit, head, entry, |mode, _| {
+                    mode != "000000"
+                });
+                first_unverified = Some(FixSurvival::Unverified { by });
+            }
+            continue;
+        }
+        // A regular file newly added by the fix and later emptied (or reduced to
+        // whitespace-only when the fix wrote non-whitespace content) fails
+        // closed as reverted rather than silently surviving.
+        if entry.old_mode == "000000"
+            && is_regular_blob_mode(&entry.new_mode)
+            && is_regular_blob_mode(head_mode)
+            && head_oid != entry.new_oid
+        {
+            let (Ok(fix_bytes), Ok(head_bytes)) = (
+                gitio::read_blob(cwd, &entry.new_oid),
+                gitio::read_blob(cwd, head_oid),
+            ) else {
+                if first_unverified.is_none() {
+                    first_unverified = Some(FixSurvival::Unverified { by: None });
+                }
+                continue;
+            };
+            if blob_emptied(&fix_bytes, &head_bytes) {
+                let by = find_entry_predicate_commit(cwd, fix_commit, head, entry, |mode, oid| {
+                    is_regular_blob_mode(mode)
+                        && gitio::read_blob(cwd, oid)
+                            .map(|bytes| blob_emptied(&fix_bytes, &bytes))
+                            .unwrap_or(false)
+                });
+                return FixSurvival::Reverted { by };
+            }
+            continue;
+        }
         if is_regular_blob_mode(&entry.old_mode)
             && is_regular_blob_mode(&entry.new_mode)
             && is_regular_blob_mode(head_mode)
@@ -1008,7 +1061,7 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
         }
     }
     if modified_text_entries.is_empty() {
-        return FixSurvival::Survives;
+        return first_unverified.unwrap_or(FixSurvival::Survives);
     }
 
     let Ok(commits) = gitio::range_commits_with_parents(cwd, fix_commit, head) else {
@@ -1016,7 +1069,6 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
     };
     let mut edge_diffs: std::collections::HashMap<(String, String), Vec<gitio::RawTreeDiffEntry>> =
         std::collections::HashMap::new();
-    let mut first_unverified: Option<FixSurvival> = None;
     for (entry, head_oid) in modified_text_entries {
         match text_blob_survives_along_history(
             cwd,
@@ -1039,12 +1091,41 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
     first_unverified.unwrap_or(FixSurvival::Survives)
 }
 
+fn blob_emptied(fix_bytes: &[u8], head_bytes: &[u8]) -> bool {
+    if fix_bytes.is_empty() {
+        return false;
+    }
+    if head_bytes.is_empty() {
+        return true;
+    }
+    !fix_bytes.contains(&0)
+        && !head_bytes.contains(&0)
+        && !fix_bytes.iter().all(|b| b.is_ascii_whitespace())
+        && head_bytes.iter().all(|b| b.is_ascii_whitespace())
+}
+
 fn find_entry_rollback_commit(
     cwd: &Path,
     fix_commit: &str,
     head: &str,
     entry: &gitio::RawTreeDiffEntry,
     mode_only: bool,
+) -> Option<String> {
+    find_entry_predicate_commit(cwd, fix_commit, head, entry, |mode, oid| {
+        if mode_only {
+            mode == entry.old_mode
+        } else {
+            mode == entry.old_mode && oid == entry.old_oid
+        }
+    })
+}
+
+fn find_entry_predicate_commit(
+    cwd: &Path,
+    fix_commit: &str,
+    head: &str,
+    entry: &gitio::RawTreeDiffEntry,
+    predicate: impl Fn(&str, &str) -> bool,
 ) -> Option<String> {
     let commits = gitio::range_commits_with_parents(cwd, fix_commit, head).ok()?;
     let mut states: std::collections::HashMap<&str, (String, String)> =
@@ -1053,14 +1134,6 @@ fn find_entry_rollback_commit(
         std::collections::HashMap::new();
     states.insert(fix_commit, (entry.new_mode.clone(), entry.new_oid.clone()));
     culprits.insert(fix_commit, None);
-
-    let is_rolled_back = |mode: &str, oid: &str| {
-        if mode_only {
-            mode == entry.old_mode
-        } else {
-            mode == entry.old_mode && oid == entry.old_oid
-        }
-    };
 
     for (commit, parents) in &commits {
         let reachable: Vec<&str> = parents
@@ -1079,7 +1152,7 @@ fn find_entry_rollback_commit(
             Some(changed) => (changed.new_mode.clone(), changed.new_oid.clone()),
             None => states[parent].clone(),
         };
-        let culprit = if is_rolled_back(&mode, &oid) {
+        let culprit = if predicate(&mode, &oid) {
             reachable
                 .iter()
                 .filter_map(|parent| culprits.get(parent).and_then(|c| c.as_ref()))
@@ -1798,7 +1871,25 @@ fn text_blob_survives_along_history(
         return FixSurvival::Unverified { by: None };
     };
     if pre_bytes.contains(&0) || fix_bytes.contains(&0) || head_bytes.contains(&0) {
+        if blob_emptied(&fix_bytes, &head_bytes) {
+            let by = find_entry_predicate_commit(cwd, fix_commit, head, entry, |mode, oid| {
+                is_regular_blob_mode(mode)
+                    && gitio::read_blob(cwd, oid)
+                        .map(|bytes| blob_emptied(&fix_bytes, &bytes))
+                        .unwrap_or(false)
+            });
+            return FixSurvival::Unverified { by };
+        }
         return FixSurvival::Survives;
+    }
+    if blob_emptied(&fix_bytes, &head_bytes) {
+        let by = find_entry_predicate_commit(cwd, fix_commit, head, entry, |mode, oid| {
+            is_regular_blob_mode(mode)
+                && gitio::read_blob(cwd, oid)
+                    .map(|bytes| blob_emptied(&fix_bytes, &bytes))
+                    .unwrap_or(false)
+        });
+        return FixSurvival::Unverified { by };
     }
     // Check EOF newline termination independently on every text fix, including
     // mixed fixes that change both text and trailing newline.
@@ -7677,5 +7768,117 @@ mod tests {
         assert_eq!(report.danger.paths, vec!["src/auth.rs"]);
         assert!(report.danger.opening_range.is_none());
         assert!(report.danger.effective_range.is_none());
+    }
+
+    #[test]
+    fn fix_survives_in_head_fails_closed_on_deleted_symlinked_restored_or_emptied_fix_files() {
+        let (_tmp, root, _t0) = init_danger_test_repo();
+
+        // 1. Modified regular file deleted later -> Unverified (not Survives).
+        commit_file(&root, "mod.rs", "broken();\n", "feat: add mod");
+        let fix_mod = commit_file(&root, "mod.rs", "fixed();\n", "fix: repair mod");
+        gitio::git(&root, &["rm", "-q", "mod.rs"]).unwrap();
+        gitio::git(&root, &["commit", "-q", "-m", "chore: delete mod"]).unwrap();
+        let del_mod = gitio::git(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            fix_survives_in_head(&root, &fix_mod, &del_mod),
+            FixSurvival::Unverified {
+                by: Some(del_mod.clone())
+            }
+        );
+
+        // 2. Modified regular file emptied later -> Unverified (not Survives).
+        commit_file(&root, "empty_mod.rs", "broken();\n", "feat: add empty_mod");
+        let fix_empty_mod =
+            commit_file(&root, "empty_mod.rs", "fixed();\n", "fix: repair empty_mod");
+        let emptied_mod = commit_file(&root, "empty_mod.rs", "", "chore: empty file");
+        assert_eq!(
+            fix_survives_in_head(&root, &fix_empty_mod, &emptied_mod),
+            FixSurvival::Unverified {
+                by: Some(emptied_mod.clone())
+            }
+        );
+
+        // 3. Newly added fix file emptied later -> Reverted (not Survives).
+        let fix_added = commit_file(
+            &root,
+            "guard.rs",
+            "pub fn guard() -> bool { true }\n",
+            "fix: add guard module",
+        );
+        let emptied_added = commit_file(&root, "guard.rs", "   \n", "chore: gut guard");
+        assert_eq!(
+            fix_survives_in_head(&root, &fix_added, &emptied_added),
+            FixSurvival::Reverted {
+                by: Some(emptied_added.clone())
+            }
+        );
+
+        // Positive control: newly added fix file with legitimate follow-up edit survives.
+        let fix_added_ok = commit_file(
+            &root,
+            "guard_ok.rs",
+            "pub fn guard() -> bool { true }\n",
+            "fix: add guard_ok",
+        );
+        let refined_added = commit_file(
+            &root,
+            "guard_ok.rs",
+            "pub fn guard() -> bool { true }\npub fn extra() {}\n",
+            "feat: extend guard_ok",
+        );
+        assert_eq!(
+            fix_survives_in_head(&root, &fix_added_ok, &refined_added),
+            FixSurvival::Survives
+        );
+
+        // 4. Deleted defective file restored later with 1-byte change -> Unverified.
+        commit_file(&root, "bad.rs", "unsafe_op();\n", "feat: add bad");
+        gitio::git(&root, &["rm", "-q", "bad.rs"]).unwrap();
+        gitio::git(&root, &["commit", "-q", "-m", "fix: delete bad"]).unwrap();
+        let fix_del = gitio::git(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let restored_del = commit_file(
+            &root,
+            "bad.rs",
+            "unsafe_op(); // back\n",
+            "chore: restore bad with comment",
+        );
+        assert_eq!(
+            fix_survives_in_head(&root, &fix_del, &restored_del),
+            FixSurvival::Unverified {
+                by: Some(restored_del.clone())
+            }
+        );
+
+        // 5. Modified regular file replaced with a symlink -> Unverified.
+        #[cfg(unix)]
+        {
+            commit_file(&root, "sym.rs", "broken();\n", "feat: add sym");
+            let fix_sym = commit_file(&root, "sym.rs", "fixed();\n", "fix: repair sym");
+            std::fs::remove_file(root.join("sym.rs")).unwrap();
+            std::os::unix::fs::symlink("guard_ok.rs", root.join("sym.rs")).unwrap();
+            gitio::git(&root, &["add", "sym.rs"]).unwrap();
+            gitio::git(
+                &root,
+                &["commit", "-q", "-m", "chore: replace with symlink"],
+            )
+            .unwrap();
+            let sym_commit = gitio::git(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(
+                fix_survives_in_head(&root, &fix_sym, &sym_commit),
+                FixSurvival::Unverified {
+                    by: Some(sym_commit)
+                }
+            );
+        }
     }
 }

@@ -177,6 +177,9 @@ pub(crate) struct AutoTrailerPlan {
     /// Commits in `base..head` (topo-reverse order) that would be recreated
     /// (directly gaining trailers or reparented on top of one).
     pub commits: Vec<String>,
+    /// Per-commit scoped trailer lines to append, keyed by original commit SHA,
+    /// containing only commits whose message actually gains at least one line.
+    pub per_commit: BTreeMap<String, Vec<String>>,
 }
 
 /// Compute which projected contribution trailers would be auto-stamped over
@@ -189,7 +192,22 @@ pub(crate) fn preview_range_trailers(
     base_rev: &str,
     head_rev: &str,
 ) -> Result<AutoTrailerPlan> {
-    let projected = crate::trailers::for_change(
+    preview_range_trailers_for_landing(cwd, state, policy, danger, base_rev, head_rev, true)
+}
+
+/// Compute per-commit scoped trailers over `base_rev..head_rev`, optionally
+/// withholding `Reviewed-by:` lines (used for replayed members in composed
+/// landings whose review did not read the replayed base).
+pub(crate) fn preview_range_trailers_for_landing(
+    cwd: &Path,
+    state: &ChangeState,
+    policy: &crate::policy::PolicyFile,
+    danger: &crate::status::DangerScope,
+    base_rev: &str,
+    head_rev: &str,
+    include_reviewed_by: bool,
+) -> Result<AutoTrailerPlan> {
+    let mut projected = crate::trailers::for_change(
         state,
         &crate::trailers::ReviewProjection {
             current_head: Some(head_rev),
@@ -197,11 +215,17 @@ pub(crate) fn preview_range_trailers(
             danger,
         },
     );
+    if !include_reviewed_by {
+        projected
+            .trailers
+            .retain(|line| !line.starts_with("Reviewed-by:"));
+    }
     if projected.trailers.is_empty() {
         return Ok(AutoTrailerPlan {
             projected,
             trailers: Vec::new(),
             commits: Vec::new(),
+            per_commit: BTreeMap::new(),
         });
     }
     let own: Vec<String> = gitio::git(
@@ -222,6 +246,7 @@ pub(crate) fn preview_range_trailers(
             projected,
             trailers: Vec::new(),
             commits: Vec::new(),
+            per_commit: BTreeMap::new(),
         });
     }
     let revisions: Vec<&str> = own.iter().map(String::as_str).collect();
@@ -240,12 +265,28 @@ pub(crate) fn preview_range_trailers(
         policy,
         danger,
     };
-    let scoped = crate::trailers::scoped_for_commits(state, &review, &range_commits, &[]);
+    let mut scoped = crate::trailers::scoped_for_commits(state, &review, &range_commits, &[]);
+    if !include_reviewed_by {
+        scoped
+            .projected
+            .trailers
+            .retain(|line| !line.starts_with("Reviewed-by:"));
+    }
     let mut will_rewrite = BTreeSet::new();
     let mut commits = Vec::new();
     let mut added_lines = BTreeSet::new();
-    for ((old, commit), per_commit) in own.iter().zip(&raw_commits).zip(&scoped.per_commit) {
-        let message = crate::trailers::edit(&commit.message, &[], per_commit);
+    let mut per_commit_map = BTreeMap::new();
+    for ((old, commit), raw_per_commit) in own.iter().zip(&raw_commits).zip(scoped.per_commit) {
+        let per_commit = if include_reviewed_by {
+            raw_per_commit
+        } else {
+            let filtered: Vec<String> = raw_per_commit
+                .into_iter()
+                .filter(|line| !line.starts_with("Reviewed-by:"))
+                .collect();
+            crate::trailers::applicable_for_commit(&commit.message, &filtered, &[])
+        };
+        let message = crate::trailers::edit(&commit.message, &[], &per_commit);
         let message_changed = message != commit.message;
         let parent_changed = commit
             .parents
@@ -256,11 +297,12 @@ pub(crate) fn preview_range_trailers(
             commits.push(old.clone());
         }
         if message_changed {
-            for line in per_commit {
+            for line in &per_commit {
                 if !crate::trailers::contains(&commit.message, line) {
                     added_lines.insert(line.clone());
                 }
             }
+            per_commit_map.insert(old.clone(), per_commit);
         }
     }
     let trailers = scoped
@@ -274,6 +316,7 @@ pub(crate) fn preview_range_trailers(
         projected: scoped.projected,
         trailers,
         commits,
+        per_commit: per_commit_map,
     })
 }
 
@@ -700,14 +743,14 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
 }
 
 /// Recreate commits in `range_base..range_head` onto `new_parent`, appending
-/// applicable missing lines from `projected` to each commit without writing
-/// any refs or ledger events. Returns `(new_tip, old_to_new_pairs)`.
+/// each commit's scoped lines from `per_commit` without writing any refs or
+/// ledger events. Returns `(new_tip, old_to_new_pairs)`.
 pub(crate) fn stamp_commit_range(
     cwd: &Path,
     range_base: &str,
     range_head: &str,
     new_parent: &str,
-    projected: &[String],
+    per_commit: &BTreeMap<String, Vec<String>>,
     sign: Option<Option<&str>>,
 ) -> Result<(String, Vec<(String, String)>)> {
     let own: Vec<String> = gitio::git(
@@ -733,12 +776,12 @@ pub(crate) fn stamp_commit_range(
     let revisions: Vec<&str> = own.iter().map(String::as_str).collect();
     let mut pairs = Vec::with_capacity(own.len());
     for (old, mut commit) in own.iter().zip(gitio::read_commits(cwd, &revisions)?) {
-        let per_commit = if projected.is_empty() {
-            Vec::new()
+        let lines = per_commit.get(old).map(Vec::as_slice).unwrap_or(&[]);
+        let message = if lines.is_empty() {
+            commit.message.clone()
         } else {
-            crate::trailers::applicable_for_commit(&commit.message, projected, &[])
+            crate::trailers::edit(&commit.message, &[], lines)
         };
-        let message = crate::trailers::edit(&commit.message, &[], &per_commit);
         let parents = map_parents(cwd, old, &commit.parents, &mapping)?;
         let landed = if message == commit.message && parents == commit.parents {
             old.clone()

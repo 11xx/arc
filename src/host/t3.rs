@@ -1739,6 +1739,15 @@ pub(crate) struct T3DelegateCounts {
     pub(crate) failed: usize,
 }
 
+/// Advisory native `(harness, session)` mapping projected from T3's provider
+/// thread table (`basis: "t3-projection"`, `authoritative: false`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct T3NativeSession {
+    pub(crate) harness: String,
+    pub(crate) session: String,
+    pub(crate) role: &'static str,
+}
+
 /// Compact non-authoritative metadata about one T3 thread
 /// (`basis: "t3-projection"`, `authoritative: false`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1757,6 +1766,8 @@ pub(crate) struct T3ThreadContext {
     pub(crate) worktree_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) delegate_counts: Option<T3DelegateCounts>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) native_sessions: Vec<T3NativeSession>,
     pub(crate) drill_down_command: String,
 }
 
@@ -1785,6 +1796,15 @@ impl T3ThreadContext {
                 "Delegates: {} total ({} active, {} failed)",
                 counts.total, counts.active, counts.failed
             ));
+        }
+        if !self.native_sessions.is_empty() {
+            let rendered = self
+                .native_sessions
+                .iter()
+                .map(|s| format!("{}:{} ({})", s.harness, s.session, s.role))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("Native sessions (projected, advisory): {rendered}"));
         }
         lines.push(format!("Inspect: `{}`", self.drill_down_command));
         lines
@@ -2522,6 +2542,24 @@ pub(crate) fn query_thread_projection(
         BTreeSet::new()
     };
 
+    let mut projected_roles: BTreeMap<(String, String), &'static str> = BTreeMap::new();
+    for pair in &native_sessions {
+        projected_roles.insert(pair.clone(), "thread");
+    }
+    if with_delegates {
+        for pair in &delegate_sessions {
+            projected_roles.entry(pair.clone()).or_insert("delegate");
+        }
+    }
+    let context_native_sessions: Vec<T3NativeSession> = projected_roles
+        .into_iter()
+        .map(|((harness, session), role)| T3NativeSession {
+            harness,
+            session,
+            role,
+        })
+        .collect();
+
     Ok(ThreadProjection {
         context: T3ThreadContext {
             basis: EXCHANGE_BASIS,
@@ -2534,6 +2572,7 @@ pub(crate) fn query_thread_projection(
             branch,
             worktree_path,
             delegate_counts,
+            native_sessions: context_native_sessions,
         },
         native_sessions,
         delegate_sessions,
@@ -4207,6 +4246,103 @@ mod tests {
         assert!(
             matches!(err, ThreadProjectionError::QueryFailed { ref message } if message.contains("exceeded 32 bytes")),
             "expected truncation error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn query_thread_projection_populates_advisory_native_sessions_and_renders_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let userdata = dir.path().join("userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        std::fs::write(userdata.join("environment-id"), "env-proj-1\n").unwrap();
+        let db = userdata.join("statev2.sqlite");
+        let sql = "
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                default_provider TEXT,
+                active_provider_thread_id TEXT,
+                deleted_at TEXT,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                last_run_ordinal INTEGER,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_subagents (
+                subagent_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                provider_thread_id TEXT,
+                child_thread_id TEXT,
+                origin TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                updated_at TEXT NOT NULL,
+                driver TEXT,
+                provider_instance_id TEXT,
+                completion_delivery_state TEXT
+            );
+            INSERT INTO orchestration_v2_projection_threads VALUES
+                ('lead-t', 'Lead Thread', 'codex', 'pt-lead', NULL, '2026-12-25T00:00:00Z', '{}'),
+                ('child-t', 'Failed Delegate', 'claudeAgent', 'pt-child', NULL, '2026-12-25T00:00:00Z', '{}');
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                ('pt-lead', 'lead-t', 1, '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"codex-lead-1\"}}'),
+                ('pt-child', 'child-t', 1, '{\"nativeThreadRef\":{\"driver\":\"claudeAgent\",\"nativeId\":\"ae74cc12-04b8-4eae-8024-66843a24e2c9\"}}');
+            INSERT INTO orchestration_v2_projection_subagents VALUES
+                ('sa-1', 'lead-t', 'run-1', 'pt-child', 'child-t', 'app-owned', 'failed', NULL, NULL, '2026-12-25T00:00:00Z', 'claudeAgent', NULL, NULL);
+        ";
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "Test fixture invokes fixed sqlite3 utility on a temporary database."
+        )]
+        let seeded = crate::child_command::command("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .status();
+        if !matches!(seeded, Ok(status) if status.success()) {
+            return;
+        }
+        let store = T3Store::at(dir.path().to_path_buf());
+
+        let child_proj = query_thread_projection(&store, "child-t", false).unwrap();
+        assert!(!child_proj.context.authoritative);
+        assert_eq!(
+            child_proj.context.native_sessions,
+            vec![T3NativeSession {
+                harness: "claude".to_string(),
+                session: "ae74cc12-04b8-4eae-8024-66843a24e2c9".to_string(),
+                role: "thread",
+            }]
+        );
+        let child_lines = child_proj.context.render_lines();
+        assert!(
+            child_lines.iter().any(|line| {
+                line.contains("Native sessions (projected, advisory):")
+                    && line.contains("claude:ae74cc12-04b8-4eae-8024-66843a24e2c9 (thread)")
+            }),
+            "{child_lines:?}"
+        );
+
+        let lead_proj = query_thread_projection(&store, "lead-t", true).unwrap();
+        assert_eq!(
+            lead_proj.context.native_sessions,
+            vec![
+                T3NativeSession {
+                    harness: "claude".to_string(),
+                    session: "ae74cc12-04b8-4eae-8024-66843a24e2c9".to_string(),
+                    role: "delegate",
+                },
+                T3NativeSession {
+                    harness: "codex".to_string(),
+                    session: "codex-lead-1".to_string(),
+                    role: "thread",
+                },
+            ]
         );
     }
 }

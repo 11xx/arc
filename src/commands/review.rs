@@ -1142,6 +1142,32 @@ fn print_changes_requested_drift(report: &StatusReport) {
     }
 }
 
+/// Resolve a stacked change's floor base when one lies strictly between
+/// `merge_base` (with the integration target) and `head`. Checks the latest
+/// recorded patchset base first (preserving `arc rebase --parent` updates),
+/// then the change's opening base, falling back to `merge_base`.
+pub(super) fn stacked_floor_base(
+    cwd: &Path,
+    st: &ChangeState,
+    merge_base: &str,
+    head: &str,
+) -> Result<String> {
+    let candidates = st
+        .latest_patchset()
+        .map(|ps| ps.base.as_str())
+        .into_iter()
+        .chain(std::iter::once(st.base.as_str()));
+    for candidate in candidates {
+        if candidate != merge_base
+            && gitio::is_ancestor(cwd, merge_base, candidate)?
+            && gitio::is_ancestor(cwd, candidate, head)?
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+    Ok(merge_base.to_string())
+}
+
 /// The base a patchset at `head` is recorded against when none is named,
 /// and the merge base with the target it was read from.
 pub(super) fn patchset_base(
@@ -1152,19 +1178,8 @@ pub(super) fn patchset_base(
     let merge_base = gitio::branch_head(&ctx.cwd, &st.target_branch)
         .ok()
         .and_then(|target_head| gitio::merge_base(&ctx.cwd, &target_head, head).ok());
-    let base = match merge_base.as_ref() {
-        Some(merge_base) => {
-            // A stacked change's opening base is a floor: use it only while it lies
-            // between the target merge base and the branch head.
-            let opening_base_is_floor = merge_base != &st.base
-                && gitio::is_ancestor(&ctx.cwd, merge_base, &st.base)?
-                && gitio::is_ancestor(&ctx.cwd, &st.base, head)?;
-            if opening_base_is_floor {
-                st.base.clone()
-            } else {
-                merge_base.clone()
-            }
-        }
+    let base = match merge_base.as_deref() {
+        Some(merge_base) => stacked_floor_base(&ctx.cwd, st, merge_base, head)?,
         None => st.base.clone(),
     };
     Ok((base, merge_base))

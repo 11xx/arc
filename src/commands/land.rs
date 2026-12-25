@@ -1140,9 +1140,9 @@ struct Planned {
     declarations: Vec<crate::integration::Declarations>,
     /// Every gate a member requires, under its one shared declaration (for stack landings).
     gates: Vec<(String, crate::gates::Gate)>,
-    /// Per-member projected contribution trailers (empty when auto-stamping is
-    /// disabled).
-    projected_trailers: Vec<Vec<String>>,
+    /// Per-member, per-commit scoped contribution trailers keyed by original
+    /// commit SHA (empty when auto-stamping is disabled or nothing is missing).
+    projected_trailers: Vec<BTreeMap<String, Vec<String>>>,
     /// Whether at least one member has missing applicable trailers to stamp.
     any_stamping: bool,
     /// Every distinct `(gate_name, declaration_identity)` obligation across members,
@@ -1702,29 +1702,20 @@ fn plan(
         let (member_projected_trailers, member_auto_trailers) = if auto_trailers {
             let mut with_ctx = selected.clone();
             with_ctx.set_review_context(declarations.review_context.clone());
-            let mut preview = super::rewrite::preview_range_trailers(
+            // A replayed member lands on a base its pre-integration review did
+            // not read, so review credit must not transfer onto replayed commits.
+            let preview = crate::commands::rewrite::preview_range_trailers_for_landing(
                 &ctx.cwd,
                 &with_ctx,
                 &policy,
                 &report.danger,
                 &patchset.base,
                 &patchset.head,
+                !replayed[index],
             )?;
-            // A replayed member lands on a base its pre-integration review did
-            // not read (waived as `replayed-unread`), so review credit must not
-            // transfer onto the replayed commits.
-            if replayed[index] {
-                preview
-                    .projected
-                    .trailers
-                    .retain(|line| !line.starts_with("Reviewed-by:"));
-                preview
-                    .trailers
-                    .retain(|line| !line.starts_with("Reviewed-by:"));
-            }
-            (preview.projected.trailers, preview.trailers)
+            (preview.per_commit, preview.trailers)
         } else {
-            (Vec::new(), Vec::new())
+            (BTreeMap::new(), Vec::new())
         };
         projected_trailers_list.push(member_projected_trailers);
         let normalized = super::gatekeeping::normalized_declarations(declarations, &selected);
@@ -3726,7 +3717,7 @@ fn compose(
     store: &Store,
     plan: &mut Plan,
     intent: &mut landing::Intent,
-    projected_trailers: &[Vec<String>],
+    projected_trailers: &[BTreeMap<String, Vec<String>>],
 ) -> Result<std::result::Result<(), Refusal>> {
     let sign = gitio::commit_gpgsign(&ctx.cwd)?.then_some(None);
     let mut composed = Vec::new();
@@ -3755,17 +3746,15 @@ fn compose(
 fn calculate(
     cwd: &Path,
     plan: &Plan,
-    projected_trailers: &[Vec<String>],
+    projected_trailers: &[BTreeMap<String, Vec<String>>],
     sign: Option<Option<&str>>,
     composed: &mut Vec<landing::ComposedMember>,
     mut inspect: Option<&mut Vec<preview::Layer>>,
 ) -> Result<std::result::Result<String, Refusal>> {
+    let empty_trailers = BTreeMap::new();
     let mut tip = plan.target_before.clone();
     for (index, member) in plan.members.iter().enumerate() {
-        let member_trailers = projected_trailers
-            .get(index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let member_trailers = projected_trailers.get(index).unwrap_or(&empty_trailers);
         let (landed, commits) = if member.replayed {
             let replayed_tip = match gitio::replay_range(cwd, &member.base, &member.head, &tip)? {
                 gitio::RangeReplay::Replayed { tip } => tip,
@@ -3791,13 +3780,21 @@ fn calculate(
                 cwd,
                 &[
                     "rev-list",
+                    "--topo-order",
                     "--reverse",
-                    &format!("{}..{}", member.base, member.head),
+                    &member.head,
+                    &format!("^{}", member.base),
                 ],
             )?;
             let replayed = gitio::git(
                 cwd,
-                &["rev-list", "--reverse", &format!("{tip}..{replayed_tip}")],
+                &[
+                    "rev-list",
+                    "--topo-order",
+                    "--reverse",
+                    &replayed_tip,
+                    &format!("^{tip}"),
+                ],
             )?;
             let original: Vec<&str> = original.lines().collect();
             let replayed: Vec<&str> = replayed.lines().collect();
@@ -3815,7 +3812,17 @@ fn calculate(
                     ),
                 );
             }
-            if member_trailers.is_empty() {
+            let replayed_trailers: BTreeMap<String, Vec<String>> = original
+                .iter()
+                .zip(&replayed)
+                .filter_map(|(orig, repl)| {
+                    member_trailers
+                        .get(*orig)
+                        .filter(|lines| !lines.is_empty())
+                        .map(|lines| ((*repl).to_string(), lines.clone()))
+                })
+                .collect();
+            if replayed_trailers.is_empty() {
                 let pairs = original
                     .iter()
                     .zip(&replayed)
@@ -3828,7 +3835,7 @@ fn calculate(
                     &tip,
                     &replayed_tip,
                     &tip,
-                    member_trailers,
+                    &replayed_trailers,
                     sign,
                 )?;
                 let by_replayed: BTreeMap<&str, &str> = stamped_pairs
@@ -4995,4 +5002,257 @@ fn abandon_command(ctx: &Ctx, attempt: &str, reason: &str) -> Result<i32> {
     drop(locks);
     super::slots::release_landing_slots(ctx, attempt);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DangerRule, DangerScope, Event, Payload};
+    use chrono::Utc;
+
+    fn init_repo(dir: &Path) {
+        gitio::git(dir, &["init", "-q", "-b", "master"]).unwrap();
+        gitio::git(dir, &["config", "user.name", "Test"]).unwrap();
+        gitio::git(dir, &["config", "user.email", "test@example.com"]).unwrap();
+    }
+
+    fn commit_file(dir: &Path, name: &str, body: &str, msg: &str) -> String {
+        std::fs::write(dir.join(name), body).unwrap();
+        gitio::git(dir, &["add", name]).unwrap();
+        gitio::git(dir, &["commit", "-q", "-m", msg]).unwrap();
+        gitio::git(dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    fn make_event(payload: Payload, harness: Option<&str>, model: Option<&str>) -> Event {
+        Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id: crate::ids::new_identifier(),
+            repository_id: "repo".to_string(),
+            change_id: "chg-scoped".to_string(),
+            created_at: Utc::now(),
+            actor: "Lead <lead@example.com>".to_string(),
+            actor_source: Some(crate::model::ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            harness: harness.map(str::to_string),
+            session: harness.map(|_| "sess-1".to_string()),
+            model: model.map(str::to_string),
+            model_provenance: Default::default(),
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            payload,
+        }
+    }
+
+    #[test]
+    fn composed_landing_scopes_contribution_trailers_per_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let base = commit_file(dir.path(), "root.txt", "root\n", "chore: root");
+
+        // Advance master so the branch must be replayed during composed landing.
+        let target_head = commit_file(dir.path(), "upstream.txt", "up\n", "chore: upstream");
+
+        gitio::git(dir.path(), &["checkout", "-q", "-b", "arc/scoped", &base]).unwrap();
+        let c1 = commit_file(dir.path(), "c1.txt", "one\n", "feat: first phase");
+        let c2 = commit_file(dir.path(), "c2.txt", "two\n", "fix: repair phase");
+
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "scoped",
+            "title": "Scoped trailers",
+            "profile": "default",
+            "target_branch": "master",
+            "branch": "arc/scoped",
+            "base": base,
+        }))
+        .unwrap();
+        let ps1: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-01",
+            "base": base,
+            "head": c1,
+            "contributors": ["codex:gpt-5#high"],
+        }))
+        .unwrap();
+        let ps2: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-02",
+            "base": base,
+            "head": c2,
+            "contributors": ["claude:sonnet#high"],
+        }))
+        .unwrap();
+        let orch_phase2: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-roles-asserted",
+            "asserted": {
+                "Orchestrated-by": ["antigravity:neon#high"]
+            },
+            "withdrawn": {},
+        }))
+        .unwrap();
+        let verdict: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "verdict-recorded",
+            "patchset_id": "ps-02",
+            "verdict": "approved",
+            "body": "looks good",
+        }))
+        .unwrap();
+
+        let events = vec![
+            make_event(opened, None, None),
+            make_event(ps1, Some("codex"), Some("gpt-5#high")),
+            make_event(orch_phase2, None, None),
+            make_event(ps2, Some("claude"), Some("sonnet#high")),
+            make_event(verdict, Some("claude"), Some("opus#high")),
+        ];
+        let state = crate::state::reduce(&events).unwrap();
+        let policy = crate::policy::PolicyFile::default();
+        let danger = DangerScope {
+            dangerous: false,
+            rule: DangerRule::NotDeclared,
+            paths: Vec::new(),
+            opening_range: None,
+            effective_range: None,
+        };
+
+        // Preview for a replayed landing withholds `Reviewed-by:` and scopes
+        // each commit's `Implemented-by:` and `Orchestrated-by:` to its phase.
+        let preview = crate::commands::rewrite::preview_range_trailers_for_landing(
+            dir.path(),
+            &state,
+            &policy,
+            &danger,
+            &base,
+            &c2,
+            false,
+        )
+        .unwrap();
+        let c1_lines = preview.per_commit.get(&c1).cloned().unwrap_or_default();
+        let c2_lines = preview.per_commit.get(&c2).cloned().unwrap_or_default();
+        assert!(
+            c1_lines
+                .iter()
+                .any(|l| l == "Implemented-by: codex:gpt-5#high"),
+            "c1 should carry phase-1 implementer: {c1_lines:?}"
+        );
+        assert!(
+            !c1_lines.iter().any(|l| l.contains("claude:sonnet#high")),
+            "c1 must not receive repair contributor: {c1_lines:?}"
+        );
+        assert!(
+            !c1_lines.iter().any(|l| l.starts_with("Orchestrated-by:")),
+            "c1 must not receive phase-2 orchestrator: {c1_lines:?}"
+        );
+        assert!(
+            !c1_lines.iter().any(|l| l.starts_with("Reviewed-by:")),
+            "replayed c1 must not receive Reviewed-by: {c1_lines:?}"
+        );
+        assert!(
+            c2_lines
+                .iter()
+                .any(|l| l == "Implemented-by: claude:sonnet#high"),
+            "c2 should carry repair implementer: {c2_lines:?}"
+        );
+        assert!(
+            c2_lines
+                .iter()
+                .any(|l| l == "Orchestrated-by: antigravity:neon#high"),
+            "c2 should carry phase-2 orchestrator: {c2_lines:?}"
+        );
+        assert!(
+            !c2_lines.iter().any(|l| l.contains("codex:gpt-5#high")),
+            "c2 must not receive phase-1 implementer: {c2_lines:?}"
+        );
+
+        // Run `calculate` on a replayed member and verify the actual landed
+        // commits keep per-commit scoped trailers.
+        let plan = Plan {
+            schema: "arc-land-plan/1",
+            shape: Shape::Composed,
+            target_branch: "master".to_string(),
+            target_before: target_head.clone(),
+            target_after: None,
+            tree: None,
+            members: vec![MemberPin {
+                change_id: "chg-scoped".to_string(),
+                slug: "scoped".to_string(),
+                patchset_id: "ps-02".to_string(),
+                base: base.clone(),
+                head: c2.clone(),
+                replayed: true,
+                replayed_approval: None,
+                branch_head: Some(c2.clone()),
+                brief_digest: None,
+                verdicts: Vec::new(),
+                external_verdicts: Vec::new(),
+                approval: ApprovalPin {
+                    reviewed_with_findings: None,
+                    replayed_approval: None,
+                    verdict_event_id: None,
+                    external_verdict_event_id: None,
+                    debt_event_id: None,
+                },
+                holds: Vec::new(),
+                blocking_findings: Vec::new(),
+                debt: None,
+                planned_debt: None,
+                lands_with: Vec::new(),
+                cross_repo_lands_with: Vec::new(),
+                prerequisites: Vec::new(),
+                gates: BTreeMap::new(),
+                gate_budgets: BTreeMap::new(),
+                budget_rules: None,
+                policy: serde_json::json!({}),
+                danger: danger.clone(),
+                iterating: false,
+                auto_trailers: preview.trailers.clone(),
+            }],
+            components: vec![vec!["chg-scoped".to_string()]],
+            gates: BTreeMap::new(),
+            budget_rules: None,
+        };
+        let mut composed = Vec::new();
+        let landed_tip = calculate(
+            dir.path(),
+            &plan,
+            &[preview.per_commit],
+            None,
+            &mut composed,
+            None,
+        )
+        .unwrap()
+        .unwrap_or_else(|r| panic!("unexpected refusal ({}): {}", r.code, r.message));
+        assert_eq!(composed.len(), 1);
+        assert_eq!(composed[0].commits.len(), 2);
+        let landed_c1 = &composed[0].commits[0].1;
+        let landed_c2 = &composed[0].commits[1].1;
+        assert_eq!(landed_c2, &landed_tip);
+        let msg_c1 = gitio::git(dir.path(), &["log", "-1", "--format=%B", landed_c1]).unwrap();
+        let msg_c2 = gitio::git(dir.path(), &["log", "-1", "--format=%B", landed_c2]).unwrap();
+        assert!(
+            msg_c1.contains("Implemented-by: codex:gpt-5#high"),
+            "{msg_c1}"
+        );
+        assert!(!msg_c1.contains("claude:sonnet#high"), "{msg_c1}");
+        assert!(!msg_c1.contains("Orchestrated-by:"), "{msg_c1}");
+        assert!(!msg_c1.contains("Reviewed-by:"), "{msg_c1}");
+        assert!(
+            msg_c2.contains("Implemented-by: claude:sonnet#high"),
+            "{msg_c2}"
+        );
+        assert!(
+            msg_c2.contains("Orchestrated-by: antigravity:neon#high"),
+            "{msg_c2}"
+        );
+        assert!(!msg_c2.contains("codex:gpt-5#high"), "{msg_c2}");
+        assert!(!msg_c2.contains("Reviewed-by:"), "{msg_c2}");
+    }
 }

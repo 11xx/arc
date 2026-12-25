@@ -4227,6 +4227,301 @@ fn first_line(body: &str) -> String {
     body.lines().next().unwrap_or_default().to_string()
 }
 
+fn check_condition_entry(
+    blocker: Blocker,
+    state: &ChangeState,
+    report: &StatusReport,
+) -> (String, String) {
+    match blocker {
+        Blocker::IntegrationMode => (
+            "integration mode allowed".to_string(),
+            report
+                .integration_mode_refusal
+                .clone()
+                .unwrap_or_else(|| "integration mode refused".to_string()),
+        ),
+        Blocker::Closed => (
+            "change is open".to_string(),
+            "change is already closed".to_string(),
+        ),
+        Blocker::BranchMissing => (
+            "branch present".to_string(),
+            format!("branch `{}` is missing", state.branch),
+        ),
+        Blocker::TargetUnreadable => (
+            "target declarations readable".to_string(),
+            format!(
+                "target `{}` cannot be resolved, so the declarations the change is judged by \
+                 could not be read",
+                state.target_branch
+            ),
+        ),
+        Blocker::LandingPending => {
+            let attempt = report.pending_landing.as_deref().unwrap_or("?");
+            (
+                "no landing attempt in progress".to_string(),
+                format!(
+                    "landing {attempt} holds this change; finish it with `arc land --recover \
+                     {attempt}`"
+                ),
+            )
+        }
+        Blocker::ForkBranch => {
+            let slug = report.fork.as_deref().unwrap_or(state.branch.as_str());
+            (
+                "not an unintegrated fork branch".to_string(),
+                crate::commands::fork::integrate_refusal(&state.branch, slug),
+            )
+        }
+        Blocker::Iterating => (
+            "integration scope is cleared".to_string(),
+            format!(
+                "change declares it is iterating; clear it with `arc iterating {} --off`",
+                state.change_id
+            ),
+        ),
+        Blocker::BlockedByChanges => (
+            "prerequisites satisfy selected mode".to_string(),
+            report
+                .blocker_status
+                .blockers_ready
+                .iter()
+                .filter(|dependency| {
+                    !dependency.integrated
+                        && !report
+                            .provisional_prerequisites
+                            .iter()
+                            .any(|reference| reference.change_id == dependency.change_id)
+                })
+                .map(|dependency| {
+                    format!(
+                        "{} (`{}`): {}",
+                        dependency.slug, dependency.change_id, dependency.status
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Blocker::LandsWith => (
+            "no unfulfilled lands-with constraint".to_string(),
+            report
+                .lands_with
+                .as_ref()
+                .map(|lands_with| {
+                    crate::commands::land::describe_block(&state.change_id, lands_with)
+                })
+                .unwrap_or_else(|| {
+                    "change must land together with its declared partner(s)".to_string()
+                }),
+        ),
+        Blocker::ReservedIdentity => (
+            "commit identities name people".to_string(),
+            report.reserved_identity.clone().unwrap_or_default(),
+        ),
+        Blocker::NeedsRebase => (
+            "rebased on target".to_string(),
+            format!(
+                "target `{}` moved with conflicting changes",
+                state.target_branch
+            ),
+        ),
+        Blocker::MergedTreeUnevaluated => {
+            let merged_short = report
+                .merged_tree
+                .as_deref()
+                .map(short_revision)
+                .unwrap_or("unknown");
+            let mut detail = format!(
+                "no required gate has run against prospective merged tree {merged_short} (merging \
+                 into `{}`); run `arc verify --against {}`",
+                state.target_branch, state.target_branch
+            );
+            if let Some(head_tree) = report.head_tree.as_deref() {
+                let passed_at_head: Vec<&str> = report
+                    .gates
+                    .iter()
+                    .filter(|gate| {
+                        gate.branch_head_evidence
+                            .as_ref()
+                            .is_some_and(|ev| ev.green)
+                    })
+                    .map(|gate| gate.name.as_str())
+                    .collect();
+                if !passed_at_head.is_empty() {
+                    detail.push_str(&format!(
+                        "\nbranch-head tree {} passed ({}), but `{}` moved so prospective \
+                         merged tree {merged_short} still needs verification",
+                        short_revision(head_tree),
+                        passed_at_head.join(", "),
+                        state.target_branch
+                    ));
+                }
+            }
+            ("merged tree evaluated".to_string(), detail)
+        }
+        Blocker::BlockingFindings => (
+            "no open blocking findings".to_string(),
+            report
+                .findings
+                .iter()
+                .filter(|finding| report.open_blocking_findings.contains(&finding.id))
+                .map(|finding| {
+                    let missing_commit = finding
+                        .resolution_commit_status
+                        .as_ref()
+                        .filter(|status| status.leaves_open())
+                        .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    format!(
+                        "`{}` [{:?}] {}{}{missing_commit}",
+                        finding.id,
+                        finding.severity,
+                        finding.summary,
+                        finding_era(finding, report)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Blocker::NoValidApproval => (
+            "valid approval at head".to_string(),
+            report
+                .approval_rejection_reason
+                .clone()
+                .unwrap_or_else(|| "current head has no valid approval".into()),
+        ),
+        Blocker::GatesNotGreen => {
+            // No declared gate is a satisfied condition nothing was checked
+            // against, and a reader must not take the tick for a pass.
+            let label = if report.gates.is_empty() {
+                format!("no gates declared for profile {}", state.profile)
+            } else {
+                "required gates green".to_string()
+            };
+            let detail = report
+                .gates
+                .iter()
+                .filter(|gate| !gate.green_at_head)
+                .map(|gate| {
+                    let head_note = gate
+                        .branch_head_evidence
+                        .as_ref()
+                        .filter(|ev| ev.green)
+                        .map(|ev| {
+                            format!(
+                                " (passed at branch-head tree {}, {})",
+                                short_revision(&ev.tree),
+                                ev.event_id
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "gate `{}` is not green at {}: {}{head_note}{}",
+                        gate.name,
+                        gate_scope(gate),
+                        gate.not_green_reason().unwrap_or_default(),
+                        gate_declaration_suffix(gate)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (label, detail)
+        }
+        Blocker::AcceptanceProbesNotGreen => (
+            "declared acceptance probes discriminate".to_string(),
+            report
+                .probes
+                .iter()
+                .filter(|probe| !probe.discriminating_at_head)
+                .map(|probe| {
+                    if probe.undischargeable {
+                        return format!(
+                            "probe `{}` cannot discharge: {}",
+                            probe.name,
+                            undischargeable_reason(probe)
+                        );
+                    }
+                    probe_blocker_line(&state.change_id, probe, false)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Blocker::SiblingsUnchanged => (
+            "declared changed siblings touched".to_string(),
+            report
+                .siblings
+                .as_ref()
+                .filter(|siblings| siblings.enforces_missing_changed())
+                .map(|siblings| {
+                    let mut lines = Vec::new();
+                    if let Some(error) = &siblings.error {
+                        lines.push(error.clone());
+                    }
+                    lines.extend(siblings.missing_changed.iter().map(|path| {
+                        format!(
+                            "declared `changed` sibling `{path}` was not touched in the \
+                             patchset's own diff"
+                        )
+                    }));
+                    lines.join("\n")
+                })
+                .unwrap_or_default(),
+        ),
+        Blocker::SiblingsExcluded => (
+            "excluded siblings untouched".to_string(),
+            report
+                .siblings
+                .as_ref()
+                .filter(|siblings| siblings.enforces_excluded())
+                .map(|siblings| {
+                    let mut lines = Vec::new();
+                    if !siblings.enforces_missing_changed() {
+                        if let Some(error) = &siblings.error {
+                            lines.push(error.clone());
+                        }
+                    }
+                    lines.extend(siblings.excluded_touched.iter().map(|entry| {
+                        format!(
+                            "excluded sibling {} was touched in the patchset's own diff",
+                            entry.format_markdown()
+                        )
+                    }));
+                    lines.join("\n")
+                })
+                .unwrap_or_default(),
+        ),
+        Blocker::ItemsUnproved => {
+            let mut details = Vec::new();
+            if let Some(error) = &report.proof_check_error {
+                details.push(format!(
+                    "local journal unreadable: cannot verify proof-required items: {error}"
+                ));
+            }
+            details.extend(report.unproved_items.iter().map(|item| {
+                format!(
+                    "`{}:{}` ({}) lacks a covering discriminating probe; run \
+                     `arc brief {} --probe <name>=<command> --for {}:{}`",
+                    item.topic, item.item, item.title, state.change_id, item.topic, item.item
+                )
+            }));
+            (
+                "proof-required progress items covered by discriminating probes".to_string(),
+                details.join("\n"),
+            )
+        }
+        Blocker::HoldActive => (
+            "no active hold".to_string(),
+            report
+                .holds
+                .iter()
+                .map(|hold| format!("hold `{}`: {}", hold.hold_event_id, hold.reason))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
 /// Full integration-readiness checklist: every gate condition, passing or
 /// failing, in exit-code precedence order. Unlike `blocker_explanation`
 /// (which lists only blockers), this renders the complete evaluation so a
@@ -4252,7 +4547,8 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
     let _ = writeln!(out);
 
     let blocked = |blocker: Blocker| report.blockers().contains(&blocker);
-    let condition = |out: &mut String, blocker: Blocker, label: &str, detail: String| {
+    for blocker in crate::blockers::PRIORITY {
+        let (label, detail) = check_condition_entry(blocker, state, report);
         if blocked(blocker) {
             let _ = writeln!(out, "  [ ] {label}");
             if !detail.is_empty() {
@@ -4263,330 +4559,60 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
         } else {
             let _ = writeln!(out, "  [x] {label}");
         }
-    };
-
-    condition(
-        &mut out,
-        Blocker::BranchMissing,
-        "branch present",
-        format!("branch `{}` is missing", state.branch),
-    );
-    condition(
-        &mut out,
-        Blocker::TargetUnreadable,
-        "target declarations readable",
-        format!(
-            "target `{}` cannot be resolved, so the declarations the change is judged by \
-             could not be read",
-            state.target_branch
-        ),
-    );
-    condition(
-        &mut out,
-        Blocker::Iterating,
-        "integration scope is cleared",
-        format!(
-            "change declares it is iterating; clear it with `arc iterating {} --off`",
-            state.change_id
-        ),
-    );
-    condition(
-        &mut out,
-        Blocker::BlockedByChanges,
-        "prerequisites satisfy selected mode",
-        report
-            .blocker_status
-            .blockers_ready
-            .iter()
-            .filter(|dependency| {
-                !dependency.integrated
-                    && !report
-                        .provisional_prerequisites
-                        .iter()
-                        .any(|reference| reference.change_id == dependency.change_id)
-            })
-            .map(|dependency| {
-                format!(
-                    "{} (`{}`): {}",
-                    dependency.slug, dependency.change_id, dependency.status
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    condition(
-        &mut out,
-        Blocker::ReservedIdentity,
-        "commit identities name people",
-        report.reserved_identity.clone().unwrap_or_default(),
-    );
-    condition(
-        &mut out,
-        Blocker::NeedsRebase,
-        "rebased on target",
-        format!(
-            "target `{}` moved with conflicting changes",
-            state.target_branch
-        ),
-    );
-    let merged_tree_detail = {
-        let merged_short = report
-            .merged_tree
-            .as_deref()
-            .map(short_revision)
-            .unwrap_or("unknown");
-        let mut detail = format!(
-            "no required gate has run against prospective merged tree {merged_short} (merging into \
-             `{}`); run `arc verify --against {}`",
-            state.target_branch, state.target_branch
-        );
-        if let Some(head_tree) = report.head_tree.as_deref() {
-            let passed_at_head: Vec<&str> = report
-                .gates
-                .iter()
-                .filter(|gate| {
-                    gate.branch_head_evidence
-                        .as_ref()
-                        .is_some_and(|ev| ev.green)
-                })
-                .map(|gate| gate.name.as_str())
-                .collect();
-            if !passed_at_head.is_empty() {
-                detail.push_str(&format!(
-                    "\nbranch-head tree {} passed ({}), but `{}` moved so prospective merged tree \
-                     {merged_short} still needs verification",
-                    short_revision(head_tree),
-                    passed_at_head.join(", "),
-                    state.target_branch
-                ));
-            }
-        }
-        detail
-    };
-    condition(
-        &mut out,
-        Blocker::MergedTreeUnevaluated,
-        "merged tree evaluated",
-        merged_tree_detail,
-    );
-    condition(
-        &mut out,
-        Blocker::BlockingFindings,
-        "no open blocking findings",
-        report
-            .findings
-            .iter()
-            .filter(|finding| report.open_blocking_findings.contains(&finding.id))
-            .map(|finding| {
-                let missing_commit = finding
-                    .resolution_commit_status
-                    .as_ref()
-                    .filter(|status| status.leaves_open())
-                    .and_then(crate::status::ResolutionCommitStatus::reason_summary)
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default();
-                format!(
-                    "`{}` [{:?}] {}{}{missing_commit}",
-                    finding.id,
-                    finding.severity,
-                    finding.summary,
-                    finding_era(finding, report)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    condition(
-        &mut out,
-        Blocker::NoValidApproval,
-        "valid approval at head",
-        report
-            .approval_rejection_reason
-            .clone()
-            .unwrap_or_else(|| "current head has no valid approval".into()),
-    );
-    // No declared gate is a satisfied condition nothing was checked
-    // against, and a reader must not take the tick for a pass.
-    let gates_label = if report.gates.is_empty() {
-        format!("no gates declared for profile {}", state.profile)
-    } else {
-        "required gates green".to_string()
-    };
-    condition(
-        &mut out,
-        Blocker::GatesNotGreen,
-        &gates_label,
-        report
-            .gates
-            .iter()
-            .filter(|gate| !gate.green_at_head)
-            .map(|gate| {
-                let head_note = gate
-                    .branch_head_evidence
-                    .as_ref()
-                    .filter(|ev| ev.green)
-                    .map(|ev| {
-                        format!(
-                            " (passed at branch-head tree {}, {})",
-                            short_revision(&ev.tree),
-                            ev.event_id
-                        )
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "gate `{}` is not green at {}: {}{head_note}{}",
-                    gate.name,
-                    gate_scope(gate),
-                    gate.not_green_reason().unwrap_or_default(),
-                    gate_declaration_suffix(gate)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    // A green gate answers whether it passes, not whether it could have
-    // failed, nor which run said so. Neither question has a blocker or an exit
-    // code, so the checklist is the only place a reader meets them.
-    for gate in &report.gates {
-        let suffix = format!(
-            "{}{}",
-            inheritance_suffix(gate),
-            discrimination_suffix(gate)
-        );
-        if !suffix.is_empty() {
-            let _ = writeln!(out, "        gate `{}`:{suffix}", gate.name);
-        }
-    }
-    condition(
-        &mut out,
-        Blocker::AcceptanceProbesNotGreen,
-        "declared acceptance probes discriminate",
-        report
-            .probes
-            .iter()
-            .filter(|probe| !probe.discriminating_at_head)
-            .map(|probe| {
-                if probe.undischargeable {
-                    return format!(
-                        "probe `{}` cannot discharge: {}",
-                        probe.name,
-                        undischargeable_reason(probe)
+        match blocker {
+            Blocker::GatesNotGreen => {
+                // A green gate answers whether it passes, not whether it could have
+                // failed, nor which run said so. Neither question has a blocker or an
+                // exit code, so the checklist is the only place a reader meets them.
+                for gate in &report.gates {
+                    let suffix = format!(
+                        "{}{}",
+                        inheritance_suffix(gate),
+                        discrimination_suffix(gate)
                     );
-                }
-                probe_blocker_line(&state.change_id, probe, false)
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    let mut item_proof_details: Vec<String> = Vec::new();
-    if let Some(error) = &report.proof_check_error {
-        item_proof_details.push(format!(
-            "local journal unreadable — cannot verify proof-required items: {error}"
-        ));
-    }
-    item_proof_details.extend(report.unproved_items.iter().map(|item| {
-        format!(
-            "`{}:{}` ({}) lacks a covering discriminating probe; run \
-             `arc brief {} --probe <name>=<command> --for {}:{}`",
-            item.topic, item.item, item.title, state.change_id, item.topic, item.item
-        )
-    }));
-    condition(
-        &mut out,
-        Blocker::SiblingsUnchanged,
-        "declared changed siblings touched",
-        report
-            .siblings
-            .as_ref()
-            .filter(|siblings| siblings.enforces_missing_changed())
-            .map(|siblings| {
-                let mut lines = Vec::new();
-                if let Some(error) = &siblings.error {
-                    lines.push(error.clone());
-                }
-                lines.extend(siblings.missing_changed.iter().map(|path| {
-                    format!(
-                        "declared `changed` sibling `{path}` was not touched in the patchset's own diff"
-                    )
-                }));
-                lines.join("\n")
-            })
-            .unwrap_or_default(),
-    );
-    condition(
-        &mut out,
-        Blocker::SiblingsExcluded,
-        "excluded siblings untouched",
-        report
-            .siblings
-            .as_ref()
-            .filter(|siblings| siblings.enforces_excluded())
-            .map(|siblings| {
-                let mut lines = Vec::new();
-                if !siblings.enforces_missing_changed() {
-                    if let Some(error) = &siblings.error {
-                        lines.push(error.clone());
+                    if !suffix.is_empty() {
+                        let _ = writeln!(out, "        gate `{}`:{suffix}", gate.name);
                     }
                 }
-                lines.extend(siblings.excluded_touched.iter().map(|entry| {
-                    format!(
-                        "excluded sibling {} was touched in the patchset's own diff",
-                        entry.format_markdown()
-                    )
-                }));
-                lines.join("\n")
-            })
-            .unwrap_or_default(),
-    );
-    if let Some(siblings) = &report.siblings {
-        if !siblings.enforces_missing_changed() && !siblings.missing_changed.is_empty() {
-            let _ = writeln!(
-                out,
-                "        advisory: missing declared `changed` sibling(s): {}",
-                siblings.missing_changed.join(", ")
-            );
-        }
-        if !siblings.enforces_excluded() && !siblings.excluded_touched.is_empty() {
-            let items = siblings
-                .excluded_touched
-                .iter()
-                .map(crate::siblings::ExcludedTouched::format_detail)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(out, "        advisory: excluded scope touched: {items}");
-        }
-        if !siblings.undeclared_scope.is_empty() {
-            let _ = writeln!(
-                out,
-                "        advisory: undeclared scope: {}",
-                siblings.undeclared_scope.join(", ")
-            );
-        }
-        if !siblings.conflicts.is_empty() {
-            let _ = writeln!(
-                out,
-                "        advisory: siblings conflict (resolved as `changed`): {}",
-                siblings.conflicts.join(", ")
-            );
+            }
+            Blocker::SiblingsExcluded => {
+                if let Some(siblings) = &report.siblings {
+                    if !siblings.enforces_missing_changed() && !siblings.missing_changed.is_empty()
+                    {
+                        let _ = writeln!(
+                            out,
+                            "        advisory: missing declared `changed` sibling(s): {}",
+                            siblings.missing_changed.join(", ")
+                        );
+                    }
+                    if !siblings.enforces_excluded() && !siblings.excluded_touched.is_empty() {
+                        let items = siblings
+                            .excluded_touched
+                            .iter()
+                            .map(crate::siblings::ExcludedTouched::format_detail)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(out, "        advisory: excluded scope touched: {items}");
+                    }
+                    if !siblings.undeclared_scope.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "        advisory: undeclared scope: {}",
+                            siblings.undeclared_scope.join(", ")
+                        );
+                    }
+                    if !siblings.conflicts.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "        advisory: siblings conflict (resolved as `changed`): {}",
+                            siblings.conflicts.join(", ")
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    condition(
-        &mut out,
-        Blocker::ItemsUnproved,
-        "proof-required progress items covered by discriminating probes",
-        item_proof_details.join("\n"),
-    );
-    condition(
-        &mut out,
-        Blocker::HoldActive,
-        "no active hold",
-        report
-            .holds
-            .iter()
-            .map(|hold| format!("hold `{}`: {}", hold.hold_event_id, hold.reason))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
 
     let notes = declaration_notes(report);
     if !notes.is_empty() {
@@ -4830,6 +4856,129 @@ mod recorded_model_tests {
                 debt_production_label(&absent),
                 "implemented by model not recorded"
             );
+        }
+    }
+
+    #[test]
+    fn check_explanation_covers_every_blocker_variant_including_five_formerly_omitted() {
+        let make_event = |payload: crate::model::Payload| crate::model::Event {
+            schema_version: crate::model::SCHEMA_VERSION,
+            event_id: crate::ids::new_identifier(),
+            repository_id: "repo".to_string(),
+            change_id: "chg-check".to_string(),
+            created_at: chrono::Utc::now(),
+            actor: "Lead <lead@example.com>".to_string(),
+            actor_source: Some(crate::model::ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            harness: None,
+            session: None,
+            model: None,
+            model_provenance: Default::default(),
+            session_link: None,
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            payload,
+        };
+        let opened: crate::model::Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "check-me",
+            "title": "Check me",
+            "profile": "default",
+            "target_branch": "master",
+            "branch": "arc/check-me",
+            "base": "base-0",
+        }))
+        .unwrap();
+        let closed: crate::model::Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-closed",
+            "outcome": "integrated",
+            "integrated_commit": "head-1",
+        }))
+        .unwrap();
+        let open_state = crate::state::reduce(&[make_event(opened.clone())]).unwrap();
+        let closed_state = crate::state::reduce(&[make_event(opened), make_event(closed)]).unwrap();
+        let gates = crate::gates::GatesFile::default();
+        let policy = crate::policy::PolicyFile::default();
+        let empty_deps = || crate::status::BlockerStatus {
+            schema: crate::status::BLOCKER_STATUS_SCHEMA,
+            blocked: false,
+            blockers_ready: Vec::new(),
+        };
+
+        // Closed blocker renders `[ ] change is open` with explanation.
+        let closed_report = crate::status::build_as_of(
+            &closed_state,
+            &gates,
+            &policy,
+            false,
+            empty_deps(),
+            Vec::new(),
+            chrono::Utc::now(),
+            None,
+            None,
+        )
+        .unwrap();
+        let closed_out = check_explanation(&closed_state, &closed_report);
+        assert!(closed_out.contains("  [ ] change is open"), "{closed_out}");
+        assert!(
+            closed_out.contains("change is already closed"),
+            "{closed_out}"
+        );
+        assert!(closed_out.contains("Exit code: 6 (closed)"), "{closed_out}");
+
+        // ForkBranch and IntegrationMode blockers render unchecked rows with details.
+        let mut fork_report = crate::status::build_as_of(
+            &open_state,
+            &gates,
+            &policy,
+            false,
+            empty_deps(),
+            Vec::new(),
+            chrono::Utc::now(),
+            None,
+            Some("fork-exp".to_string()),
+        )
+        .unwrap();
+        fork_report.select_mode(
+            crate::integration::Mode::Authoritative,
+            Some("authority held by another replica".to_string()),
+        );
+        let fork_out = check_explanation(&open_state, &fork_report);
+        assert!(
+            fork_out.contains("  [ ] integration mode allowed"),
+            "{fork_out}"
+        );
+        assert!(
+            fork_out.contains("authority held by another replica"),
+            "{fork_out}"
+        );
+        assert!(
+            fork_out.contains("  [ ] not an unintegrated fork branch"),
+            "{fork_out}"
+        );
+
+        // Every Blocker variant in PRIORITY produces a non-empty checklist label
+        // and non-empty explanation detail for the five formerly omitted variants.
+        for blocker in crate::blockers::PRIORITY {
+            let (label, detail) = check_condition_entry(blocker, &open_state, &fork_report);
+            assert!(!label.is_empty(), "{blocker:?} must have a checklist label");
+            if matches!(
+                blocker,
+                Blocker::IntegrationMode
+                    | Blocker::Closed
+                    | Blocker::LandingPending
+                    | Blocker::ForkBranch
+                    | Blocker::LandsWith
+            ) {
+                assert!(
+                    !detail.is_empty(),
+                    "{blocker:?} must have non-empty check --explain detail"
+                );
+            }
         }
     }
 }
