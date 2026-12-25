@@ -428,6 +428,12 @@ pub struct Gate {
     /// refusals only: the gate is still required and judged like any other.
     #[serde(skip, default)]
     pub head_removes: bool,
+    /// Added on top of the destination declarations by a change branch through
+    /// `GatesFile::owe_also`. Change-added gates remain owed and evaluated,
+    /// while their `paths` never expand `coverage.gates` on target-declared
+    /// gates.
+    #[serde(skip, default)]
+    pub(crate) added_by_change: bool,
 }
 
 /// What a gate's pass answers for.
@@ -1071,27 +1077,54 @@ impl GatesFile {
         for gate in self.gates.values_mut() {
             gate.confine = self.confine.clone();
         }
-        let coverage: BTreeMap<_, _> = self
+        let target_coverage: BTreeMap<_, _> = self
+            .gates
+            .iter()
+            .filter(|(_, gate)| !gate.added_by_change)
+            .map(|(name, gate)| (name.clone(), gate.paths.clone()))
+            .collect();
+        let all_coverage: BTreeMap<_, _> = self
             .gates
             .iter()
             .map(|(name, gate)| (name.clone(), gate.paths.clone()))
             .collect();
-        let mut selection_inputs = self
-            .gates
-            .values()
-            .flat_map(|gate| {
-                std::iter::once(gate.command.clone())
-                    .chain(gate.environment.clone())
-                    .chain(gate.selector.clone())
-            })
-            .collect::<Vec<_>>();
-        selection_inputs.sort();
-        selection_inputs.dedup();
+        let collect_inputs = |include_added: bool| {
+            let mut inputs = self
+                .gates
+                .values()
+                .filter(|gate| include_added || !gate.added_by_change)
+                .flat_map(|gate| {
+                    std::iter::once(gate.command.clone())
+                        .chain(gate.environment.clone())
+                        .chain(gate.selector.clone())
+                })
+                .collect::<Vec<_>>();
+            inputs.sort();
+            inputs.dedup();
+            inputs
+        };
+        let target_selection_inputs = if self.selection.base_passes {
+            collect_inputs(false)
+        } else {
+            Vec::new()
+        };
+        let all_selection_inputs = if self.selection.base_passes {
+            collect_inputs(true)
+        } else {
+            Vec::new()
+        };
         for gate in self.gates.values_mut() {
-            if self.selection.base_passes {
-                gate.coverage.selection_inputs = selection_inputs.clone();
+            if gate.added_by_change {
+                if self.selection.base_passes {
+                    gate.coverage.selection_inputs = all_selection_inputs.clone();
+                }
+                gate.coverage.gates = all_coverage.clone();
+            } else {
+                if self.selection.base_passes {
+                    gate.coverage.selection_inputs = target_selection_inputs.clone();
+                }
+                gate.coverage.gates = target_coverage.clone();
             }
-            gate.coverage.gates = coverage.clone();
             gate.coverage.base_passes = self.selection.base_passes;
         }
     }
@@ -1259,12 +1292,13 @@ impl GatesFile {
         crate::gate_budget::merge_rules(&mut self.budget, own.budget);
         crate::gate_budget::merge_probes(&mut self.probes, own.probes);
         let mut divergences = Vec::new();
-        for (name, gate) in own.gates {
+        for (name, mut gate) in own.gates {
             match self.gates.get_mut(&name) {
                 None => {
                     if let Some(error) = own.invariant_errors.remove(&name) {
                         self.invariant_errors.insert(name.clone(), error);
                     }
+                    gate.added_by_change = true;
                     self.gates.insert(name, gate);
                 }
                 Some(current) if current.same_check(&gate) => current.absorb(gate),
@@ -1462,6 +1496,15 @@ pub fn select_delta(
         "schema": "arc-gate-delta/1", "source_tree": source_tree,
         "target_tree": target_tree, "paths": paths, "gates": declared_gates,
     });
+    let dangerous_touched = paths.iter().any(|path| {
+        gate.coverage
+            .dangerous
+            .iter()
+            .any(|pattern| crate::policy::glob_match(pattern, path))
+    });
+    if dangerous_touched {
+        return None;
+    }
     let protected = paths.iter().any(|path| {
         (gate.coverage.base_passes
             && (crate::base_pass::protected(path)
@@ -1470,11 +1513,6 @@ pub fn select_delta(
                     .selection_inputs
                     .iter()
                     .any(|command| command.contains(path))))
-            || gate
-                .coverage
-                .dangerous
-                .iter()
-                .any(|pattern| crate::policy::glob_match(pattern, path))
             || (!gate.coverage.is_inert(path) && !gate.coverage.is_named(path))
     });
     if protected && gate.coverage.enabled() {
@@ -1941,6 +1979,126 @@ mod tests {
         assert_eq!(
             combined.probes.as_ref().unwrap().test_paths,
             vec!["spec/**".to_string(), "tests/**".to_string()]
+        );
+    }
+
+    /// Claim: dangerous paths always prevent delta selection even when path
+    /// coverage is disabled, while non-dangerous deltas still reach a custom
+    /// selector script.
+    #[test]
+    fn select_delta_blocks_dangerous_paths_without_path_coverage_while_keeping_custom_selector() {
+        let cwd = tempfile::tempdir().unwrap();
+        let selector = r#"printf '{"schema":"arc-gate-selection/1","complete":true,"gates":[],"request":%s}' "$(cat)""#;
+        let mut file = declared(&format!(
+            "[gates.unit]\ncommand = 'true'\nselector = {}\n",
+            serde_json::to_string(selector).unwrap()
+        ));
+        file.set_danger(vec!["secrets/**".into()]);
+        file.refresh_coverage();
+        let gate = &file.gates["unit"];
+        assert!(!gate.coverage.enabled());
+        let declared_gates = vec!["unit".to_string()];
+
+        let dangerous = select_delta(
+            cwd.path(),
+            gate,
+            "unit",
+            "src_tree",
+            "dst_tree",
+            &declared_gates,
+            &["secrets/key.pem".to_string()],
+        );
+        assert!(
+            dangerous.is_none(),
+            "dangerous path must force the gate to run even without path coverage"
+        );
+
+        let safe = select_delta(
+            cwd.path(),
+            gate,
+            "unit",
+            "src_tree",
+            "dst_tree",
+            &declared_gates,
+            &["src/lib.rs".to_string()],
+        );
+        assert!(
+            safe.is_some(),
+            "custom selector must still deselect non-dangerous deltas when path coverage is disabled"
+        );
+    }
+
+    /// Claim: gates added by a change branch in `owe_also` never expand
+    /// `coverage.gates` on target-declared gates, so a dummy gate claiming
+    /// previously unclaimed paths cannot deselect target path-scoped gates.
+    #[test]
+    fn owe_also_keeps_target_gate_coverage_isolated_from_change_added_gates() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut target = declared("[gates.unit]\ncommand = 'cargo test'\npaths = ['src/']\n");
+        target.refresh_coverage();
+        let before_identity = declaration_identity(&target.gates["unit"]);
+
+        let own = declared(
+            "[gates.unit]\ncommand = 'cargo test'\npaths = ['src/']\n\
+             [gates.dummy]\ncommand = 'true'\npaths = ['Cargo.toml', 'unclaimed/**']\n",
+        );
+        let divergences = target.owe_also(own, "master", "change");
+        assert!(divergences.is_empty());
+
+        let unit = &target.gates["unit"];
+        assert_eq!(
+            unit.coverage.gates.keys().cloned().collect::<Vec<_>>(),
+            vec!["unit".to_string()]
+        );
+        assert_eq!(declaration_identity(unit), before_identity);
+        assert!(!unit.coverage.is_named("Cargo.toml"));
+        assert!(unit.coverage.affects("unit", "Cargo.toml"));
+
+        let declared_gates = vec!["dummy".to_string(), "unit".to_string()];
+        assert!(
+            select_delta(
+                cwd.path(),
+                unit,
+                "unit",
+                "src_tree",
+                "dst_tree",
+                &declared_gates,
+                &["Cargo.toml".to_string()],
+            )
+            .is_none(),
+            "target gate must still run on a path claimed only by a change-added gate"
+        );
+
+        let dummy = &target.gates["dummy"];
+        assert_eq!(
+            dummy.coverage.gates.keys().cloned().collect::<Vec<_>>(),
+            vec!["dummy".to_string(), "unit".to_string()]
+        );
+        assert!(!dummy.coverage.affects("dummy", "src/lib.rs"));
+        assert!(
+            select_delta(
+                cwd.path(),
+                dummy,
+                "dummy",
+                "src_tree",
+                "dst_tree",
+                &declared_gates,
+                &["src/lib.rs".to_string()],
+            )
+            .is_some(),
+            "change-added gate retains its own coverage selection"
+        );
+
+        let second = declared("[gates.dummy2]\ncommand = 'true'\npaths = ['other/**']\n");
+        assert!(target.owe_also(second, "master", "change2").is_empty());
+        assert_eq!(
+            target.gates["unit"]
+                .coverage
+                .gates
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["unit".to_string()]
         );
     }
 }

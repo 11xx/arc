@@ -3364,6 +3364,13 @@ fn replayed_approval(
     let verdict = state
         .latest_verdict()
         .filter(|verdict| verdict.verdict == Verdict::Approved && verdict.provisional.is_none())?;
+    let position = |patchset_id: &str| {
+        state
+            .patchsets
+            .iter()
+            .position(|patchset| patchset.id == patchset_id)
+    };
+    let mut replay_index = position(&latest.id)?;
     let mut replay = latest;
     while replay.id != verdict.patchset_id {
         let (event, origin) = replay.replay_origin.as_ref()?;
@@ -3371,11 +3378,9 @@ fn replayed_approval(
             return None;
         }
         let prior_id = replay.replayed_identical_from.as_deref()?;
-        let prior = state
-            .patchsets
-            .iter()
-            .find(|patchset| patchset.id == prior_id)?;
-        if prior.id >= replay.id
+        let prior_index = position(prior_id)?;
+        let prior = &state.patchsets[prior_index];
+        if prior_index >= replay_index
             || prior.approved_head != prior.head
             || prior.brief_ref != replay.brief_ref
             || external
@@ -3393,6 +3398,7 @@ fn replayed_approval(
         {
             return None;
         }
+        replay_index = prior_index;
         replay = prior;
     }
     (replay.id != latest.id).then(|| crate::model::ReplayedIdentical {
@@ -3409,8 +3415,18 @@ enum ReviewedWithFindingsOutcome {
     Inapplicable,
 }
 
+fn verdict_clears_assessed(
+    state: &ChangeState,
+    policy: &PolicyFile,
+    verdict: &crate::state::VerdictEntry,
+) -> bool {
+    !state.verdict_uses_assessed(verdict, policy.policy.review_clearance)
+        || state.verdict_clearance_gap(verdict).is_none()
+}
+
 fn eligible_cr_rounds(
     state: &ChangeState,
+    policy: &PolicyFile,
     independent: &impl Fn(&crate::state::VerdictEntry) -> bool,
 ) -> u32 {
     state
@@ -3419,6 +3435,7 @@ fn eligible_cr_rounds(
         .filter(|entry| {
             entry.verdict == Verdict::ChangesRequested
                 && state.review_eligible(&entry.event_id, &entry.origin_replica_id)
+                && verdict_clears_assessed(state, policy, entry)
                 && independent(entry)
         })
         .map(|entry| &entry.patchset_id)
@@ -3452,7 +3469,8 @@ fn reviewed_with_findings(
     else {
         return ReviewedWithFindingsOutcome::Inapplicable;
     };
-    if !independent(verdict)
+    if !verdict_clears_assessed(state, policy, verdict)
+        || !independent(verdict)
         || external
             .iter()
             .rfind(|entry| entry.revision == reviewed.head)
@@ -3460,7 +3478,7 @@ fn reviewed_with_findings(
     {
         return ReviewedWithFindingsOutcome::Inapplicable;
     }
-    let rounds = eligible_cr_rounds(state, independent);
+    let rounds = eligible_cr_rounds(state, policy, independent);
     if rounds < limit
         || latest.approved_head != latest.head
         || reviewed.approved_head != reviewed.head
@@ -3974,6 +3992,9 @@ fn build_report(
         drift.iter().all(|entry| !edited.contains(&entry.path))
     };
     let verdict_is_independent = |entry: &crate::state::VerdictEntry| {
+        if !verdict_clears_assessed(state, policy, entry) {
+            return false;
+        }
         if !danger.requires_independent_review(policy) {
             return true;
         }
@@ -3995,7 +4016,7 @@ fn build_report(
     };
     let review_rounds_completed = (!state.is_closed()
         && (review_rounds.is_some() || routing_review_rounds.is_some()))
-    .then(|| eligible_cr_rounds(state, &verdict_is_independent));
+    .then(|| eligible_cr_rounds(state, policy, &verdict_is_independent));
     let at_review_round_limit = routing_review_rounds
         .zip(review_rounds_completed)
         .is_some_and(|(limit, completed)| completed >= limit);
@@ -4405,6 +4426,12 @@ fn build_report(
                 .iter()
                 .find(|brief| brief.event_id == brief_ref.event_id)?;
             let baseline_revision = brief.base_revision.as_deref().unwrap_or("");
+            let patchset_head_tree = if current_head.as_deref() == Some(patchset.head.as_str()) {
+                head_tree.clone()
+            } else {
+                cwd.and_then(|cwd| gitio::commit_tree(cwd, &patchset.head).ok())
+            };
+            let dirty_waiver = state.eligible_dirty_tree_waiver();
             Some(
                 brief
                     .acceptance_probes
@@ -4499,8 +4526,13 @@ fn build_report(
                                 && baseline_inconclusive_reason.is_none()
                                 && baseline_timeout_failure.is_none()
                                 && baseline_budget_ok
-                                && final_evidence
-                                    .is_some_and(|entry| entry.result == VerifyResult::Pass)
+                                && final_evidence.is_some_and(|entry| {
+                                    final_probe_clean_at_head(
+                                        entry,
+                                        patchset_head_tree.as_deref(),
+                                        dirty_waiver,
+                                    )
+                                })
                                 && final_timeout_failure.is_none()
                                 && final_budget_ok,
                             undischargeable,
@@ -4724,6 +4756,8 @@ fn build_report(
             "restore_branch".into()
         } else if target_unreadable {
             format!("restore_target:{}", state.target_branch)
+        } else if let Some(fork_slug) = &fork {
+            format!("promote_fork:{fork_slug}")
         } else if dependency_status
             .blockers_ready
             .iter()
@@ -4854,6 +4888,7 @@ fn build_report(
     // nothing at all.
     let higher_priority_work = state.is_closed()
         || current_head.is_none()
+        || fork.is_some()
         || dependency_status.blocked
         || reserved.is_some()
         || needs_rebase
@@ -5466,6 +5501,8 @@ impl StatusReport {
             self.ready_reason = reason.clone();
             if mode == crate::integration::Mode::Authoritative {
                 self.next_action = "check_provisional".into();
+            } else if final_round_requires_authority {
+                self.next_action = "request_review".into();
             }
         }
     }
@@ -5501,6 +5538,29 @@ impl StatusReport {
 /// 0 when there is none, which is what makes the change integrate-ready.
 pub fn check_exit_code(report: &StatusReport) -> i32 {
     report.readiness.exit_code()
+}
+
+/// Final probe execution at head must satisfy the same clean, unmoved worktree
+/// and tree-provenance rules as gate evidence.
+fn final_probe_clean_at_head(
+    entry: &state::VerificationEntry,
+    head_tree: Option<&str>,
+    waiver: Option<&state::DirtyTreeWaiver>,
+) -> bool {
+    let expected_tree = head_tree.or(entry.tree.as_deref());
+    let tree_matches = if entry.attested {
+        expected_tree.is_none_or(|expected| {
+            entry
+                .tested_tree
+                .as_deref()
+                .is_none_or(|tested| tested == expected)
+        })
+    } else if entry.worktree_dirty == Some(true) {
+        true
+    } else {
+        expected_tree.is_none_or(|expected| entry.tested_tree.as_deref() == Some(expected))
+    };
+    entry.green_at_head(waiver) && tree_matches
 }
 
 fn verification_result_label(result: Option<VerifyResult>) -> String {
@@ -6277,5 +6337,555 @@ mod tests {
             probe_timeout_failure(false, None, Some(1)),
             Some(ProbeTimeoutFailure::UnmeasuredForTimeout { timeout_seconds: 1 })
         );
+    }
+
+    fn test_event(
+        id: &str,
+        actor: &str,
+        model: Option<&str>,
+        payload: serde_json::Value,
+    ) -> crate::model::Event {
+        let mut obj = serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": id,
+            "repository_id": "repo",
+            "change_id": "chg",
+            "actor": actor,
+            "created_at": "2026-10-01T00:00:00Z",
+        });
+        if let Some(model) = model {
+            obj["model"] = serde_json::json!(model);
+        }
+        obj.as_object_mut()
+            .unwrap()
+            .extend(payload.as_object().unwrap().clone());
+        serde_json::from_value(obj).unwrap()
+    }
+
+    fn empty_blocker_status() -> BlockerStatus {
+        BlockerStatus {
+            schema: BLOCKER_STATUS_SCHEMA,
+            blocked: false,
+            blockers_ready: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn probe_statuses_rejects_dirty_moved_or_mismatched_tree_final_probe() {
+        let base_rev = "1".repeat(40);
+        let head_rev = "2".repeat(40);
+        let head_tree = "3".repeat(40);
+        let dirty_tree = "4".repeat(40);
+        let brief_id = "01J00000000000000000000002";
+
+        let base_events = vec![
+            test_event(
+                "01J00000000000000000000001",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "probe-clean",
+                    "title": "probe clean check",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/probe-clean",
+                    "base": base_rev,
+                }),
+            ),
+            test_event(
+                brief_id,
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "brief-recorded",
+                    "body": "contract",
+                    "base_revision": base_rev,
+                    "acceptance_probes": [{"name": "marker", "command": "true"}],
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000003",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-1",
+                    "base": base_rev,
+                    "head": head_rev,
+                    "brief_ref": {"event_id": brief_id},
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000004",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "verification-recorded",
+                    "command": "true",
+                    "revision": base_rev,
+                    "result": "fail",
+                    "exit_code": 1,
+                    "hostname": "host",
+                    "probe": {
+                        "brief_event_id": brief_id,
+                        "name": "marker",
+                        "phase": "baseline",
+                    },
+                }),
+            ),
+        ];
+
+        let run_case = |extra: Vec<crate::model::Event>| -> StatusReport {
+            let mut events = base_events.clone();
+            events.extend(extra);
+            let state = state::reduce(&events).unwrap();
+            build_as_of(
+                &state,
+                &GatesFile::default(),
+                &PolicyFile::default(),
+                false,
+                empty_blocker_status(),
+                Vec::new(),
+                Utc::now(),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let final_probe_event = |id: &str,
+                                 attested: bool,
+                                 tested_tree: Option<&str>,
+                                 worktree_dirty: Option<bool>,
+                                 tree_moved: bool| {
+            let mut payload = serde_json::json!({
+                "event_type": "verification-recorded",
+                "command": "true",
+                "revision": head_rev,
+                "tree": head_tree,
+                "result": "pass",
+                "hostname": "host",
+                "attested": attested,
+                "tree_moved": tree_moved,
+                "probe": {
+                    "brief_event_id": brief_id,
+                    "name": "marker",
+                    "phase": "final",
+                },
+            });
+            if let Some(tree) = tested_tree {
+                payload["tested_tree"] = serde_json::json!(tree);
+            }
+            if let Some(dirty) = worktree_dirty {
+                payload["worktree_dirty"] = serde_json::json!(dirty);
+            }
+            test_event(id, "author", None, payload)
+        };
+
+        // Dirty worktree without waiver must not discharge.
+        let dirty = run_case(vec![final_probe_event(
+            "01J00000000000000000000005",
+            false,
+            Some(&dirty_tree),
+            Some(true),
+            false,
+        )]);
+        assert!(!dirty.probes[0].discriminating_at_head);
+        assert!(dirty
+            .blockers()
+            .contains(&Blocker::AcceptanceProbesNotGreen));
+
+        // Worktree that moved mid-run must not discharge.
+        let moved = run_case(vec![final_probe_event(
+            "01J00000000000000000000005",
+            false,
+            Some(&head_tree),
+            Some(false),
+            true,
+        )]);
+        assert!(!moved.probes[0].discriminating_at_head);
+
+        // Clean flag with mismatched tested_tree must not discharge.
+        let wrong_tree = run_case(vec![final_probe_event(
+            "01J00000000000000000000005",
+            false,
+            Some(&dirty_tree),
+            Some(false),
+            false,
+        )]);
+        assert!(!wrong_tree.probes[0].discriminating_at_head);
+
+        // Eligible dirty-tree waiver for head_rev excuses dirty, unmoved probe evidence.
+        let waived = run_case(vec![
+            final_probe_event(
+                "01J00000000000000000000005",
+                false,
+                Some(&dirty_tree),
+                Some(true),
+                false,
+            ),
+            test_event(
+                "01J00000000000000000000006",
+                "lead",
+                None,
+                serde_json::json!({
+                    "event_type": "dirty-tree-waived",
+                    "reason": "untracked log file",
+                    "revision": head_rev,
+                }),
+            ),
+        ]);
+        assert!(waived.probes[0].discriminating_at_head);
+
+        // Clean, unmoved probe matching head_tree discharges.
+        let clean = run_case(vec![final_probe_event(
+            "01J00000000000000000000005",
+            false,
+            Some(&head_tree),
+            Some(false),
+            false,
+        )]);
+        assert!(clean.probes[0].discriminating_at_head);
+
+        // Attested final pass discharges without local tree provenance.
+        let attested = run_case(vec![final_probe_event(
+            "01J00000000000000000000005",
+            true,
+            None,
+            None,
+            false,
+        )]);
+        assert!(attested.probes[0].discriminating_at_head);
+    }
+
+    #[test]
+    fn reviewed_with_findings_requires_assessed_clearance_on_changes_requested() {
+        let base_rev = "1".repeat(40);
+        let head_rev = "2".repeat(40);
+        let make_state = |reviewer: &str, model: Option<&str>| {
+            let events = vec![
+                test_event(
+                    "01J00000000000000000000001",
+                    "author",
+                    None,
+                    serde_json::json!({
+                        "event_type": "change-opened",
+                        "slug": "assessed-cr",
+                        "title": "assessed cr check",
+                        "profile": "local",
+                        "target_branch": "master",
+                        "branch": "arc/assessed-cr",
+                        "base": base_rev,
+                        "review_rounds": 1,
+                    }),
+                ),
+                test_event(
+                    "01J00000000000000000000002",
+                    "author",
+                    None,
+                    serde_json::json!({
+                        "event_type": "patchset-added",
+                        "patchset_id": "ps-1",
+                        "base": base_rev,
+                        "head": head_rev,
+                    }),
+                ),
+                test_event(
+                    "01J00000000000000000000003",
+                    reviewer,
+                    model,
+                    serde_json::json!({
+                        "event_type": "finding-added",
+                        "finding_id": "f-1",
+                        "blocking": true,
+                        "severity": "major",
+                        "summary": "fix edge case",
+                        "patchset_id": "ps-1",
+                    }),
+                ),
+                test_event(
+                    "01J00000000000000000000004",
+                    reviewer,
+                    model,
+                    serde_json::json!({
+                        "event_type": "verdict-recorded",
+                        "patchset_id": "ps-1",
+                        "verdict": "changes-requested",
+                    }),
+                ),
+                test_event(
+                    "01J00000000000000000000005",
+                    "author",
+                    None,
+                    serde_json::json!({
+                        "event_type": "disposition-recorded",
+                        "finding_id": "f-1",
+                        "status": "resolved",
+                    }),
+                ),
+            ];
+            state::reduce(&events).unwrap()
+        };
+
+        let mut assessed_policy = PolicyFile::default();
+        assessed_policy.policy.review_clearance = crate::policy::ReviewClearance::Assessed;
+
+        let mut resolutions = BTreeMap::new();
+        resolutions.insert("f-1".to_string(), ResolutionCommitStatus::Unbound);
+
+        // Agent without ladder clearance has a clearance gap under assessed policy.
+        let unassessed_agent = make_state("reviewer-bot", Some("codex:gpt-5#high"));
+        assert_eq!(
+            eligible_cr_rounds(&unassessed_agent, &assessed_policy, &|_| true),
+            0
+        );
+        let latest = unassessed_agent.latest_patchset().unwrap();
+        let verdict = unassessed_agent.latest_verdict().unwrap();
+        assert!(matches!(
+            reviewed_with_findings(
+                &unassessed_agent,
+                &assessed_policy,
+                None,
+                1,
+                None,
+                latest,
+                verdict,
+                &resolutions,
+                &[],
+                &[],
+                &|_| true,
+            ),
+            ReviewedWithFindingsOutcome::Inapplicable
+        ));
+
+        // Under legacy policy the same CR qualifies.
+        let legacy_policy = PolicyFile::default();
+        assert_eq!(
+            eligible_cr_rounds(&unassessed_agent, &legacy_policy, &|_| true),
+            1
+        );
+        assert!(matches!(
+            reviewed_with_findings(
+                &unassessed_agent,
+                &legacy_policy,
+                None,
+                1,
+                None,
+                latest,
+                verdict,
+                &resolutions,
+                &[],
+                &[],
+                &|_| true,
+            ),
+            ReviewedWithFindingsOutcome::Qualified(_)
+        ));
+
+        // Under assessed policy a clearing human reviewer qualifies.
+        let clearing_human = make_state("Reviewer <reviewer@example.com>", None);
+        assert_eq!(
+            eligible_cr_rounds(&clearing_human, &assessed_policy, &|_| true),
+            1
+        );
+        let latest_h = clearing_human.latest_patchset().unwrap();
+        let verdict_h = clearing_human.latest_verdict().unwrap();
+        assert!(matches!(
+            reviewed_with_findings(
+                &clearing_human,
+                &assessed_policy,
+                None,
+                1,
+                None,
+                latest_h,
+                verdict_h,
+                &resolutions,
+                &[],
+                &[],
+                &|_| true,
+            ),
+            ReviewedWithFindingsOutcome::Qualified(_)
+        ));
+    }
+
+    #[test]
+    fn replayed_approval_follows_patchset_index_across_ps99_to_ps100() {
+        let dir = tempfile::tempdir().unwrap();
+        gitio::git(dir.path(), &["init"]).unwrap();
+        gitio::git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+        gitio::git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        gitio::git(dir.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+
+        std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+        gitio::git(dir.path(), &["add", "base.txt"]).unwrap();
+        gitio::git(dir.path(), &["commit", "-m", "base1"]).unwrap();
+        let base1 = gitio::head(dir.path()).unwrap();
+
+        std::fs::write(dir.path().join("work.txt"), "feature\n").unwrap();
+        gitio::git(dir.path(), &["add", "work.txt"]).unwrap();
+        gitio::git(dir.path(), &["commit", "-m", "feature"]).unwrap();
+        let head1 = gitio::head(dir.path()).unwrap();
+
+        gitio::git(dir.path(), &["checkout", &base1]).unwrap();
+        std::fs::write(dir.path().join("other.txt"), "target move\n").unwrap();
+        gitio::git(dir.path(), &["add", "other.txt"]).unwrap();
+        gitio::git(dir.path(), &["commit", "-m", "base2"]).unwrap();
+        let base2 = gitio::head(dir.path()).unwrap();
+
+        std::fs::write(dir.path().join("work.txt"), "feature\n").unwrap();
+        gitio::git(dir.path(), &["add", "work.txt"]).unwrap();
+        gitio::git(dir.path(), &["commit", "-m", "feature replayed"]).unwrap();
+        let head2 = gitio::head(dir.path()).unwrap();
+
+        let mut events = vec![test_event(
+            "01J00000000000000000000000",
+            "author",
+            None,
+            serde_json::json!({
+                "event_type": "change-opened",
+                "slug": "ps100",
+                "title": "patchset 100 replay",
+                "profile": "local",
+                "target_branch": "master",
+                "branch": "arc/ps100",
+                "base": base1,
+            }),
+        )];
+        for n in 1..=99 {
+            events.push(test_event(
+                &format!("01J0000000000000000000{n:04}"),
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": format!("ps-{n}"),
+                    "base": base1,
+                    "head": head1,
+                }),
+            ));
+        }
+        events.push(test_event(
+            "01J00000000000000000000200",
+            "reviewer",
+            None,
+            serde_json::json!({
+                "event_type": "verdict-recorded",
+                "patchset_id": "ps-99",
+                "verdict": "approved",
+            }),
+        ));
+        events.push(test_event(
+            "01J00000000000000000000201",
+            "author",
+            None,
+            serde_json::json!({
+                "event_type": "patchset-added",
+                "patchset_id": "ps-100",
+                "base": base2,
+                "head": head2,
+                "replayed_identical_from": "ps-99",
+            }),
+        ));
+        let state = state::reduce(&events).unwrap();
+        let latest = state.latest_patchset().unwrap();
+        assert_eq!(latest.id, "ps-100");
+        let replay = replayed_approval(&state, Some(dir.path()), latest, &[]).unwrap();
+        assert_eq!(replay.reviewed_patchset, "ps-99");
+        assert_eq!(replay.reviewed_base, base1);
+        assert_eq!(replay.replayed_base, base2);
+
+        // Self-referential or forward replay pointer must be rejected.
+        let mut bad_state = state.clone();
+        bad_state
+            .patchsets
+            .last_mut()
+            .unwrap()
+            .replayed_identical_from = Some("ps-100".into());
+        assert!(replayed_approval(
+            &bad_state,
+            Some(dir.path()),
+            bad_state.latest_patchset().unwrap(),
+            &[],
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn fork_branch_routes_next_action_and_select_mode_updates_provisional_refusal() {
+        let base_rev = "1".repeat(40);
+        let head_rev = "2".repeat(40);
+        let events = vec![
+            test_event(
+                "01J00000000000000000000001",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "fork-routing",
+                    "title": "fork routing",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "fork/demo",
+                    "base": base_rev,
+                }),
+            ),
+            test_event(
+                "01J00000000000000000000002",
+                "author",
+                None,
+                serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-1",
+                    "base": base_rev,
+                    "head": head_rev,
+                }),
+            ),
+        ];
+        let state = state::reduce(&events).unwrap();
+        let fork_report = build_as_of(
+            &state,
+            &GatesFile::default(),
+            &PolicyFile::default(),
+            false,
+            empty_blocker_status(),
+            Vec::new(),
+            Utc::now(),
+            None,
+            Some("demo".into()),
+        )
+        .unwrap();
+        assert!(fork_report.blockers().contains(&Blocker::ForkBranch));
+        assert_eq!(fork_report.next_action, "promote_fork:demo");
+        assert!(fork_report.review_options.is_empty());
+
+        let mut provisional = build_as_of(
+            &state,
+            &GatesFile::default(),
+            &PolicyFile::default(),
+            false,
+            empty_blocker_status(),
+            Vec::new(),
+            Utc::now(),
+            None,
+            None,
+        )
+        .unwrap();
+        provisional.has_valid_approval = false;
+        provisional.approval_waived_by_debt = false;
+        provisional.next_action = "integrate".into();
+        provisional.reviewed_with_findings = Some(crate::model::ReviewedWithFindings {
+            verdict: "01J00000000000000000000009".into(),
+            reviewed_patchset: "ps-1".into(),
+            rounds: 1,
+            limit: 1,
+            findings: Vec::new(),
+        });
+        provisional.select_mode(crate::integration::Mode::Provisional, None);
+        assert_eq!(
+            provisional.blockers().first(),
+            Some(&Blocker::IntegrationMode)
+        );
+        assert!(provisional.reviewed_with_findings.is_none());
+        assert_eq!(provisional.next_action, "request_review");
     }
 }

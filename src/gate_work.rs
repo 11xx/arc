@@ -571,6 +571,19 @@ pub fn payload_uses_work(payload: &Payload) -> bool {
     }
 }
 
+fn suspension_valid_at(
+    suspension: &crate::gate_suspension::Suspension,
+    gate: Option<&str>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    gate.is_some_and(|gate| suspension.covers(gate))
+        && suspension.in_force(at)
+        && (suspension.until - suspension.since)
+            .num_milliseconds()
+            .try_into()
+            .is_ok_and(|ms: u64| ms > 0 && ms <= crate::gate_suspension::CEILING_MS)
+}
+
 pub fn validate_timing(
     event_id: &str,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -692,7 +705,11 @@ pub fn validate_timing(
             (judgement.verdict == crate::gate_budget::BudgetVerdict::Suspended)
                 == judgement.suspension.is_some()
                 && judgement.suspension.as_ref().is_none_or(|suspension| {
-                    gate.is_some_and(|gate| suspension.covers(gate))
+                    judgement
+                        .budget_mode
+                        .unwrap_or(crate::gate_budget::BudgetMode::Legacy)
+                        == crate::gate_budget::BudgetMode::Legacy
+                        && suspension_valid_at(suspension, gate, created_at)
                         && judgement.run_ms == timing.run_ms
                         && judgement
                             .run_ms
@@ -746,24 +763,37 @@ pub fn validate_timing(
         } else {
             crate::gate_budget::ExecutionOutcome::completed_pass()
         };
+        let mode = judgement
+            .budget_mode
+            .unwrap_or(crate::gate_budget::BudgetMode::Legacy);
         let expected = crate::gate_budget::decide_destination(
             outcome,
             &crate::gate_budget::DestinationBudgetPolicy {
                 budget_ms: judgement.budget_ms,
                 budget_sources: &judgement.sources,
-                mode: judgement
-                    .budget_mode
-                    .unwrap_or(crate::gate_budget::BudgetMode::Legacy),
+                mode,
                 mode_sources: &[],
                 surface: crate::gate_budget::BudgetSurface::Integration,
-                suspension: judgement.suspension.as_deref(),
+                suspension: None,
             },
             timing,
         )
         .to_judgement();
+        let suspended_at_run = outcome.is_completed_pass()
+            && expected.verdict == crate::gate_budget::BudgetVerdict::OverBudget
+            && mode == crate::gate_budget::BudgetMode::Legacy
+            && judgement
+                .suspension
+                .as_deref()
+                .is_some_and(|suspension| suspension_valid_at(suspension, gate, created_at));
+        let expected_verdict = if suspended_at_run {
+            crate::gate_budget::BudgetVerdict::Suspended
+        } else {
+            expected.verdict
+        };
         ensure!(
             judgement.run_ms == timing.run_ms
-                && judgement.verdict == expected.verdict
+                && judgement.verdict == expected_verdict
                 && judgement.excuse == expected.excuse,
             "invalid recorded busy-host judgement"
         );
@@ -1295,5 +1325,136 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_event(&pub_event).is_err());
+    }
+
+    /// Claim: a verification receipt validly suspended at recording time stays
+    /// replayable after the suspension expires, while a receipt whose
+    /// suspension was not in force at recording time is rejected.
+    #[test]
+    fn expired_local_suspension_replays_when_in_force_at_recording_time() {
+        use super::*;
+        use crate::gate_budget::{BudgetAcceptanceBasis, BudgetMode, BudgetVerdict};
+        use crate::gate_suspension::Suspension;
+
+        let recorded_at = chrono::DateTime::parse_from_rfc3339("2025-01-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let prior_at = recorded_at - chrono::Duration::minutes(5);
+        let identity = Identity {
+            gate: "unit".into(),
+            declaration: format!("sha256:{}", "a".repeat(64)),
+            hostname: "host".into(),
+            host: None,
+        };
+        let reference_event: Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01J00000000000000000000001",
+            "repository_id": "repo",
+            "change_id": "chg",
+            "actor": "tester",
+            "created_at": prior_at,
+            "event_type": "verification-recorded",
+            "gate": "unit",
+            "revision": "c".repeat(40),
+            "tree": "b".repeat(40),
+            "tested_tree": "b".repeat(40),
+            "declaration": identity.declaration,
+            "command": "true",
+            "result": "pass",
+            "exit_code": 0,
+            "attested": false,
+            "worktree_dirty": false,
+            "tree_moved": false,
+            "timed_out": false,
+            "hostname": "host",
+            "run_ms": 900,
+            "instructions": 1000,
+            "work_identity": identity,
+        }))
+        .unwrap();
+        let reference = Reference {
+            execution: Box::new(reference_event.clone()),
+            digest: event_digest(&reference_event),
+            instructions: 1000,
+            run_ms: 900,
+            ancestry: None,
+        };
+        let make_suspended_event = |suspension: Suspension, mode: BudgetMode| -> Event {
+            let judgement = crate::gate_budget::BudgetJudgement {
+                excuse: None,
+                suspension: Some(Box::new(suspension)),
+                raise_allowance_ms: None,
+                raise_budget_max_ms: None,
+                budget_mode: Some(mode),
+                budget_acceptance_basis: Some(BudgetAcceptanceBasis::Suspended),
+                verdict: BudgetVerdict::Suspended,
+                budget_ms: Some(1000),
+                run_ms: Some(1200),
+                excess_ms: Some(200),
+                sources: Vec::new(),
+            };
+            serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "01J00000000000000000000002",
+                "repository_id": "repo",
+                "change_id": "chg",
+                "actor": "tester",
+                "created_at": recorded_at,
+                "event_type": "verification-recorded",
+                "gate": "unit",
+                "revision": "c".repeat(40),
+                "tree": "b".repeat(40),
+                "tested_tree": "b".repeat(40),
+                "declaration": identity.declaration,
+                "command": "true",
+                "result": "pass",
+                "exit_code": 0,
+                "attested": false,
+                "worktree_dirty": false,
+                "tree_moved": false,
+                "timed_out": false,
+                "hostname": "host",
+                "run_ms": 1200,
+                "instructions": 1000,
+                "work_identity": identity,
+                "work_reference": reference,
+                "budget_at_run": judgement,
+            }))
+            .unwrap()
+        };
+
+        // Valid at recording time (2025-01-01T12:00:00Z), expired long before now.
+        let valid_then = Suspension {
+            event_id: "01J00000000000000000000000".into(),
+            actor: "operator".into(),
+            reason: "loaded host".into(),
+            since: recorded_at - chrono::Duration::minutes(10),
+            until: recorded_at + chrono::Duration::minutes(50),
+            gates: vec!["unit".into()],
+        };
+        assert!(!valid_then.in_force(chrono::Utc::now()));
+        validate_event(&make_suspended_event(
+            valid_then.clone(),
+            BudgetMode::Legacy,
+        ))
+        .unwrap();
+
+        // Already expired at recording time: must be rejected.
+        let expired_at_run = Suspension {
+            until: recorded_at - chrono::Duration::seconds(1),
+            ..valid_then.clone()
+        };
+        assert!(validate_event(&make_suspended_event(expired_at_run, BudgetMode::Legacy)).is_err());
+
+        // Not yet started at recording time: must be rejected.
+        let future_at_run = Suspension {
+            since: recorded_at + chrono::Duration::seconds(1),
+            until: recorded_at + chrono::Duration::minutes(30),
+            ..valid_then.clone()
+        };
+        assert!(validate_event(&make_suspended_event(future_at_run, BudgetMode::Legacy)).is_err());
+
+        // Hard budget mode never honors a local suspension.
+        assert!(validate_event(&make_suspended_event(valid_then, BudgetMode::Hard)).is_err());
     }
 }
