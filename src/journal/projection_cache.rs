@@ -1331,6 +1331,28 @@ fn fingerprint_journal(hot: &Path, mode: &mut ScanMode<'_>) -> Option<String> {
     ) {
         return None;
     }
+    let exchange_dir = hot.join(super::EXCHANGE_DIR);
+    match fs::symlink_metadata(&exchange_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            hasher.update(b"exchd1");
+            if !scan_optional_file(
+                &mut hasher,
+                b"exch_pending",
+                "exchange/pending.json",
+                &exchange_dir.join("pending.json"),
+                mode,
+            ) {
+                return None;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"exchd0");
+        }
+        Err(_) => return None,
+    }
     Some(hex::encode(hasher.finalize()))
 }
 
@@ -1757,6 +1779,7 @@ pub(super) fn write(store: &Store, hot: &Path, snapshot: ProjectionSnapshot) {
     let mut always_journal = HashSet::new();
     always_journal.insert("events.jsonl".to_string());
     always_journal.insert("bindings.jsonl".to_string());
+    always_journal.insert("exchange/pending.json".to_string());
     let mut journal_mode = ScanMode::Record {
         write_cutoff,
         known_digests: Some(&snapshot.known_journal_digests),
@@ -1986,5 +2009,16 @@ mod tests {
         write(&store, &journal_a, empty_snapshot(HashMap::new()));
         assert!(read(&store, &journal_a).is_none());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // An unsettled exchange pending marker invalidates a warm cache entry.
+        write(&store, &journal_a, empty_snapshot(HashMap::new()));
+        assert!(read(&store, &journal_a).is_some());
+        let exchange_dir = journal_a.join(super::super::EXCHANGE_DIR);
+        fs::create_dir_all(&exchange_dir).unwrap();
+        fs::write(exchange_dir.join("pending.json"), b"{}").unwrap();
+        assert!(
+            read(&store, &journal_a).is_none(),
+            "pending exchange marker must invalidate cached journal projection"
+        );
     }
 }

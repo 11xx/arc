@@ -53,11 +53,15 @@ impl Source {
 /// material, a link, anything but a file or a directory, or a path the
 /// record cannot state on one line of text.
 pub(super) fn resolve(ctx: &Ctx, raw: &str) -> Result<Source> {
+    resolve_at(&ctx.cwd, raw)
+}
+
+fn resolve_at(cwd: &Path, raw: &str) -> Result<Source> {
     let requested = config::expand_tilde(raw)?;
     let requested = if requested.is_absolute() {
         requested
     } else {
-        ctx.cwd.join(requested)
+        cwd.join(requested)
     };
     // Rebuilding the path from its components drops a trailing slash or `.`,
     // which would otherwise make the lookup follow a link to a directory. A
@@ -255,6 +259,16 @@ pub(super) fn refuse_location(
     source: &Source,
     in_place: bool,
 ) -> Result<()> {
+    refuse_location_at(&ctx.cwd, dir, hot, source, in_place)
+}
+
+fn refuse_location_at(
+    cwd: &Path,
+    dir: &Path,
+    hot: &Path,
+    source: &Source,
+    in_place: bool,
+) -> Result<()> {
     let path = &source.path;
     // Where this journal itself lives is not the material's to answer for.
     let own = path.strip_prefix(hot).unwrap_or(path);
@@ -268,7 +282,7 @@ pub(super) fn refuse_location(
             named.as_os_str().to_string_lossy()
         );
     }
-    let mut stands = vec![ctx.cwd.clone()];
+    let mut stands = vec![cwd.to_path_buf()];
     stands.extend(std::env::current_dir().ok());
     for cwd in stands {
         if std::fs::canonicalize(&cwd).is_ok_and(|cwd| cwd.starts_with(path)) {
@@ -350,6 +364,7 @@ pub(super) fn refuse_location(
         if first != DIR
             && (first.starts_with('.')
                 || first == super::super::EXCHANGE_DIR
+                || first == super::super::attachments::ATTACHMENTS_DIR
                 || (inside.components().count() == 1 && !source.is_dir()))
         {
             bail!(
@@ -477,20 +492,32 @@ pub(super) fn refuse_tracked(source: &Source) -> Result<()> {
     Ok(())
 }
 
-/// `path` with `.` and `..` resolved by name, without touching the
-/// filesystem.
-fn lexical(path: &Path) -> PathBuf {
-    let mut resolved = PathBuf::new();
-    for component in path.components() {
+/// Whether a relative link `target` stored in `holder` (under `root_path`)
+/// climbs above `root_path` at any step, including paths like
+/// `../<root_name>/...` that would point elsewhere once `root_path` is moved
+/// or renamed.
+fn relative_link_escapes_root(root_path: &Path, holder: &Path, target: &Path) -> bool {
+    let Ok(rel_holder) = holder.strip_prefix(root_path) else {
+        return true;
+    };
+    let mut depth: usize = rel_holder
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count();
+    for component in target.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                resolved.pop();
+                let Some(next) = depth.checked_sub(1) else {
+                    return true;
+                };
+                depth = next;
             }
-            other => resolved.push(other),
+            Component::Normal(_) => depth += 1,
+            Component::RootDir | Component::Prefix(_) => return true,
         }
     }
-    resolved
+    false
 }
 
 /// Walk the opened material, refusing what the move would break or what is
@@ -549,7 +576,7 @@ pub(super) fn survey(source: &Source, in_place: bool) -> Result<Measure> {
                 .read_link(name)
                 .with_context(|| format!("cannot read link {}", path.display()))?;
             let holder = path.parent().unwrap_or(root_path);
-            if target.is_relative() && !lexical(&holder.join(&target)).starts_with(root_path) {
+            if target.is_relative() && relative_link_escapes_root(root_path, holder, &target) {
                 bail!(
                     "{} is a relative link leading out of {}, which would point elsewhere once moved",
                     path.display(),
@@ -559,4 +586,76 @@ pub(super) fn survey(source: &Source, in_place: bool) -> Result<Measure> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn refuse_location_rejects_journal_attachments_dir_and_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let cwd = root.join("elsewhere");
+        let hot = root.join("journal");
+        let attachments_dir = hot.join(super::super::super::attachments::ATTACHMENTS_DIR);
+        let blob = attachments_dir.join("deadbeef.png");
+        let loose_dir = hot.join("scratch");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&attachments_dir).unwrap();
+        std::fs::create_dir_all(&loose_dir).unwrap();
+        std::fs::write(&blob, b"stub").unwrap();
+
+        let dir_source = resolve_at(&cwd, attachments_dir.to_str().unwrap()).unwrap();
+        let err = refuse_location_at(&cwd, &hot, &hot, &dir_source, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("part of the journal arc keeps"), "{err}");
+
+        let blob_source = resolve_at(&cwd, blob.to_str().unwrap()).unwrap();
+        let err = refuse_location_at(&cwd, &hot, &hot, &blob_source, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("part of the journal arc keeps"), "{err}");
+
+        let loose_source = resolve_at(&cwd, loose_dir.to_str().unwrap()).unwrap();
+        refuse_location_at(&cwd, &hot, &hot, &loose_source, false).unwrap();
+    }
+
+    #[test]
+    fn survey_rejects_relative_symlink_climbing_out_and_back_into_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let cwd = root.join("elsewhere");
+        let box_dir = root.join("mybox");
+        let sub_dir = box_dir.join("sub");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(box_dir.join("file.txt"), b"hello").unwrap();
+
+        assert!(relative_link_escapes_root(
+            &box_dir,
+            &box_dir,
+            Path::new("../mybox/file.txt")
+        ));
+        assert!(relative_link_escapes_root(
+            &box_dir,
+            &sub_dir,
+            Path::new("../../mybox/file.txt")
+        ));
+        assert!(!relative_link_escapes_root(
+            &box_dir,
+            &sub_dir,
+            Path::new("../file.txt")
+        ));
+
+        symlink("../mybox/file.txt", box_dir.join("reenter")).unwrap();
+        let source = resolve_at(&cwd, box_dir.to_str().unwrap()).unwrap();
+        let err = match survey(&source, false) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("expected survey to reject symlink escaping root"),
+        };
+        assert!(err.contains("relative link leading out of"), "{err}");
+    }
 }

@@ -135,11 +135,11 @@ impl Scanner {
         if !token.contains(['/', '\\', '.', ':']) {
             return found;
         }
-        if let Some(start) = self.local_path_start(token) {
-            found.push((start, token.len(), Kind::LocalPath));
-            return found;
-        }
-        for (start, run) in runs(token, |c| c.is_ascii_digit() || c == '.') {
+        let (scan_network, local_path) = match self.local_path_start(token) {
+            Some(start) => (&token[..start], Some(start)),
+            None => (token, None),
+        };
+        for (start, run) in runs(scan_network, |c| c.is_ascii_digit() || c == '.') {
             if run.split('.').count() == 4 {
                 if let Ok(address) = run.parse::<Ipv4Addr>() {
                     if private_v4(address) {
@@ -148,18 +148,27 @@ impl Scanner {
                 }
             }
         }
-        for (start, run) in runs(token, |c| c.is_ascii_hexdigit() || c == ':') {
+        for (start, run) in runs(scan_network, |c| c.is_ascii_hexdigit() || c == ':') {
             if run.matches(':').count() >= 2 {
-                if let Ok(address) = run.parse::<Ipv6Addr>() {
-                    if private_v6(address) {
-                        found.push((start, start + run.len(), Kind::PrivateAddress));
-                    }
+                let parsed = run
+                    .parse::<Ipv6Addr>()
+                    .ok()
+                    .map(|address| (run, address))
+                    .or_else(|| {
+                        let trimmed = run.strip_suffix(':')?;
+                        (!run.ends_with("::"))
+                            .then(|| trimmed.parse::<Ipv6Addr>().ok().map(|addr| (trimmed, addr)))
+                            .flatten()
+                    })
+                    .filter(|(_, address)| private_v6(*address));
+                if let Some((candidate, _)) = parsed {
+                    found.push((start, start + candidate.len(), Kind::PrivateAddress));
                 }
             }
         }
         // `_` never appears in a host name, but it continues an identifier,
         // so `self.local_state` is not read as the host `self.local`.
-        for (start, run) in runs(token, |c| {
+        for (start, run) in runs(scan_network, |c| {
             c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
         }) {
             let run = run.trim_end_matches('.');
@@ -171,6 +180,9 @@ impl Scanner {
             if private {
                 found.push((start, start + run.len(), Kind::PrivateHost));
             }
+        }
+        if let Some(start) = local_path {
+            found.push((start, token.len(), Kind::LocalPath));
         }
         found
     }
@@ -204,9 +216,17 @@ impl Scanner {
             });
         let windows = token
             .contains('\\')
-            .then(|| token.to_ascii_lowercase().find(":\\users\\"))
-            .flatten()
-            .and_then(|at| at.checked_sub(1));
+            .then(|| {
+                let lower = token.to_ascii_lowercase();
+                lower.match_indices(":\\users\\").find_map(|(at, _)| {
+                    let drive = at.checked_sub(1)?;
+                    (token.is_char_boundary(drive)
+                        && token.as_bytes()[drive].is_ascii_alphabetic()
+                        && boundary(drive))
+                    .then_some(drive)
+                })
+            })
+            .flatten();
         [posix, windows].into_iter().flatten().min()
     }
 }
@@ -359,6 +379,55 @@ mod tests {
         assert_eq!(
             scanner.strip("read /home/alice/a.md\nthen ping 192.168.0.2.\nok\n"),
             "read [local path]\nthen ping [private address].\nok\n"
+        );
+    }
+
+    #[test]
+    fn windows_drive_check_handles_multibyte_utf8_and_non_letters() {
+        let scanner = Scanner::new(Vec::<PathBuf>::new());
+        assert_eq!(kinds(&scanner, "é:\\Users\\bob\\notes.md"), vec![]);
+        assert_eq!(kinds(&scanner, "中:\\users\\alice\\x"), vec![]);
+        assert_eq!(
+            kinds(&scanner, "1:\\Users\\bob\\x =:\\Users\\bob\\x"),
+            vec![]
+        );
+        assert_eq!(
+            kinds(&scanner, r"HOME=C:\Users\dana\x"),
+            vec![(Kind::LocalPath, r"C:\Users\dana\x".to_string())]
+        );
+    }
+
+    #[test]
+    fn dual_redaction_strips_network_prefix_and_local_path() {
+        let scanner = Scanner::new(Vec::<PathBuf>::new());
+        assert_eq!(
+            kinds(&scanner, "scp 192.168.1.20:/home/a/notes.md"),
+            vec![
+                (Kind::PrivateAddress, "192.168.1.20".to_string()),
+                (Kind::LocalPath, "/home/a/notes.md".to_string()),
+            ]
+        );
+        assert_eq!(
+            scanner.strip("scp 192.168.1.20:/home/a/notes.md\n"),
+            "scp [private address]:[local path]\n"
+        );
+        assert_eq!(
+            kinds(&scanner, "rsync alice@nas.local:/home/a/notes.md"),
+            vec![
+                (Kind::PrivateHost, "nas.local".to_string()),
+                (Kind::LocalPath, "/home/a/notes.md".to_string()),
+            ]
+        );
+        assert_eq!(
+            scanner.strip("rsync alice@nas.local:/home/a/notes.md\n"),
+            "rsync alice@[private host]:[local path]\n"
+        );
+        assert_eq!(
+            kinds(&scanner, "scp fd12:3456::1:/home/a/notes.md"),
+            vec![
+                (Kind::PrivateAddress, "fd12:3456::1".to_string()),
+                (Kind::LocalPath, "/home/a/notes.md".to_string()),
+            ]
         );
     }
 }

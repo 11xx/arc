@@ -617,18 +617,20 @@ impl Rewrites {
     }
 
     /// The later of two revisions of one section: equal text, or the one a
-    /// recorded redaction leads to. Text no redaction relates differs.
+    /// recorded redaction strictly leads to without a cycle. Cyclic or
+    /// unrelated revisions return `None` so a cycle can never restore
+    /// redacted text.
     fn later<'a>(&self, id: &str, held: &'a str, incoming: &'a str) -> Option<&'a str> {
         if held == incoming {
             return Some(held);
         }
         let (held_digest, incoming_digest) = (body_digest(held), body_digest(incoming));
-        if self.leads(id, &held_digest, &incoming_digest) {
-            Some(incoming)
-        } else if self.leads(id, &incoming_digest, &held_digest) {
-            Some(held)
-        } else {
-            None
+        let held_to_incoming = self.leads(id, &held_digest, &incoming_digest);
+        let incoming_to_held = self.leads(id, &incoming_digest, &held_digest);
+        match (held_to_incoming, incoming_to_held) {
+            (true, false) => Some(incoming),
+            (false, true) => Some(held),
+            (true, true) | (false, false) => None,
         }
     }
 }
@@ -966,5 +968,40 @@ mod tests {
         let returned = JournalBundle::parse(&bundle.to_bytes().unwrap()).unwrap();
         assert_eq!(bundle.digest().unwrap(), returned.digest().unwrap());
         assert_eq!(bundle.held_back().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewrites_later_refuses_cyclic_redaction_edges() {
+        let original = "# Secret\n\ntoken=abc\n";
+        let redacted = "# Secret\n\ntoken=[redacted]\n";
+        let orig_digest = body_digest(original);
+        let red_digest = body_digest(redacted);
+
+        let acyclic = Rewrites(BTreeMap::from([(
+            BASE_SECTION.to_string(),
+            vec![(orig_digest.clone(), red_digest.clone())],
+        )]));
+        assert_eq!(
+            acyclic.later(BASE_SECTION, original, redacted),
+            Some(redacted)
+        );
+        assert_eq!(
+            acyclic.later(BASE_SECTION, redacted, original),
+            Some(redacted)
+        );
+        assert_eq!(
+            acyclic.later(BASE_SECTION, redacted, redacted),
+            Some(redacted)
+        );
+
+        let cyclic = Rewrites(BTreeMap::from([(
+            BASE_SECTION.to_string(),
+            vec![
+                (orig_digest.clone(), red_digest.clone()),
+                (red_digest, orig_digest),
+            ],
+        )]));
+        assert_eq!(cyclic.later(BASE_SECTION, redacted, original), None);
+        assert_eq!(cyclic.later(BASE_SECTION, original, redacted), None);
     }
 }

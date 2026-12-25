@@ -75,14 +75,43 @@ const PROVENANCE_BACKUP: &str = "events.jsonl.bak";
 /// rename on the journal's own filesystem.
 const REPAIR_STAGING_DIR: &str = ".repair-staging";
 
+thread_local! {
+    static HELD_TRANSITION_LOCKS: std::cell::RefCell<HashMap<PathBuf, usize>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn lock_key(dir: &Path) -> PathBuf {
+    resolve_existing_prefix(dir).unwrap_or_else(|_| canonical_dir(dir))
+}
+
+fn holds_transition_lock(dir: &Path) -> bool {
+    let key = lock_key(dir);
+    HELD_TRANSITION_LOCKS.with(|locks| locks.borrow().get(&key).copied().unwrap_or(0) > 0)
+}
+
 /// Serialize journal transitions whose preflight depends on current state.
 /// The lock file persists, while the OS releases ownership with this handle,
 /// so a crashed writer cannot strand the journal behind a stale marker.
-pub(crate) struct JournalTransitionLock(File);
+pub(crate) struct JournalTransitionLock {
+    file: File,
+    transition_key: Option<PathBuf>,
+}
 
 impl Drop for JournalTransitionLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        if let Some(key) = self.transition_key.take() {
+            HELD_TRANSITION_LOCKS.with(|locks| {
+                let mut locks = locks.borrow_mut();
+                if let Some(count) = locks.get_mut(&key) {
+                    if *count <= 1 {
+                        locks.remove(&key);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            });
+        }
+        let _ = self.file.unlock();
     }
 }
 
@@ -96,8 +125,19 @@ fn lock_journal_events(dir: &Path) -> Result<JournalTransitionLock> {
     lock_journal_file(dir, JOURNAL_EVENTS_LOCK, "events")
 }
 
+/// Acquire the events lock without running cross-journal promotion recovery
+/// that takes `transition.lock`, preserving lock order when another lock
+/// below `transition.lock` (such as `replica.lock`) is already held.
+fn lock_journal_events_without_transition_recovery(dir: &Path) -> Result<JournalTransitionLock> {
+    recover_journal_writes_inner(dir, true)?;
+    let lock = lock_journal_file_for_exchange(dir, JOURNAL_EVENTS_LOCK, "events")?;
+    ensure_exchange_settled(dir)?;
+    check_event_tail(dir, &event_log_raw(dir)?)?;
+    Ok(lock)
+}
+
 fn lock_journal_file(dir: &Path, name: &str, purpose: &str) -> Result<JournalTransitionLock> {
-    recover_journal_writes(dir)?;
+    recover_journal_writes_inner(dir, holds_transition_lock(dir))?;
     let lock = lock_journal_file_for_exchange(dir, name, purpose)?;
     ensure_exchange_settled(dir)?;
     check_event_tail(dir, &event_log_raw(dir)?)?;
@@ -128,7 +168,119 @@ fn lock_journal_file_for_exchange(
         crate::store::LOCK_TIMEOUT,
         crate::store::LockMode::Exclusive,
     )?;
-    Ok(JournalTransitionLock(file))
+    let transition_key = if name == JOURNAL_TRANSITION_LOCK {
+        let key = lock_key(dir);
+        HELD_TRANSITION_LOCKS.with(|locks| {
+            *locks.borrow_mut().entry(key.clone()).or_insert(0) += 1;
+        });
+        Some(key)
+    } else {
+        None
+    };
+    Ok(JournalTransitionLock {
+        file,
+        transition_key,
+    })
+}
+
+/// Acquire a shared read lock on a journal lock file without failing on a
+/// read-only journal that has not created its lock directory yet.
+fn lock_journal_file_shared(
+    dir: &Path,
+    name: &str,
+    purpose: &str,
+) -> Result<Option<JournalTransitionLock>> {
+    let path = dir.join(JOURNAL_LOCK_DIR).join(name);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let lock_dir = dir.join(JOURNAL_LOCK_DIR);
+            if std::fs::create_dir_all(&lock_dir).is_err() {
+                return Ok(None);
+            }
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(_) => return Ok(None),
+            }
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("cannot open journal {purpose} lock {}", path.display()));
+        }
+    };
+    crate::store::wait_for_lock(
+        &file,
+        &path,
+        &format!("journal {purpose}"),
+        crate::store::LOCK_TIMEOUT,
+        crate::store::LockMode::Shared,
+    )?;
+    Ok(Some(JournalTransitionLock {
+        file,
+        transition_key: None,
+    }))
+}
+
+/// Acquire the same journal lock file across two journals in canonical path
+/// order so concurrent multi-journal operations never deadlock.
+fn lock_two_journal_files_for_exchange(
+    first: &Path,
+    second: &Path,
+    name: &str,
+    purpose: &str,
+) -> Result<(JournalTransitionLock, Option<JournalTransitionLock>)> {
+    let first_key = lock_key(first);
+    let second_key = lock_key(second);
+    if first_key == second_key {
+        return Ok((lock_journal_file_for_exchange(first, name, purpose)?, None));
+    }
+    if first_key < second_key {
+        let a = lock_journal_file_for_exchange(first, name, purpose)?;
+        let b = lock_journal_file_for_exchange(second, name, purpose)?;
+        Ok((a, Some(b)))
+    } else {
+        let b = lock_journal_file_for_exchange(second, name, purpose)?;
+        let a = lock_journal_file_for_exchange(first, name, purpose)?;
+        Ok((a, Some(b)))
+    }
+}
+
+/// Recover and acquire transition locks across two journals in canonical path
+/// order. Recovery runs on both journals before either transition lock is held
+/// so cross-journal recovery never re-enters a held transition lock.
+fn lock_two_journal_transitions(
+    first: &Path,
+    second: &Path,
+) -> Result<(JournalTransitionLock, Option<JournalTransitionLock>)> {
+    let first_key = lock_key(first);
+    let second_key = lock_key(second);
+    if first_key == second_key {
+        return Ok((lock_journal_transition(first)?, None));
+    }
+    let (lo, hi) = if first_key < second_key {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    recover_journal_writes_inner(lo, holds_transition_lock(lo))?;
+    recover_journal_writes_inner(hi, holds_transition_lock(hi))?;
+    let lo_lock = lock_journal_file_for_exchange(lo, JOURNAL_TRANSITION_LOCK, "transition")?;
+    let hi_lock = lock_journal_file_for_exchange(hi, JOURNAL_TRANSITION_LOCK, "transition")?;
+    ensure_exchange_settled(lo)?;
+    check_event_tail(lo, &event_log_raw(lo)?)?;
+    ensure_exchange_settled(hi)?;
+    check_event_tail(hi, &event_log_raw(hi)?)?;
+    if first_key < second_key {
+        Ok((lo_lock, Some(hi_lock)))
+    } else {
+        Ok((hi_lock, Some(lo_lock)))
+    }
 }
 
 /// Workspace-wide lock serializing prerequisite graph mutations across all
@@ -157,7 +309,10 @@ pub(super) fn lock_depend_graph(fallback_dir: &Path) -> Result<JournalTransition
         crate::store::LOCK_TIMEOUT,
         crate::store::LockMode::Exclusive,
     )?;
-    Ok(JournalTransitionLock(file))
+    Ok(JournalTransitionLock {
+        file,
+        transition_key: None,
+    })
 }
 
 /// Transition locks held by `arc begin` across source promotion and item
@@ -194,7 +349,6 @@ pub(crate) fn lock_begin_transitions(
         .map(|reference| locate_artifact(ctx, reference).map(|loc| loc.hot))
         .transpose()?;
     let item_dir = has_item.then(|| resolve_dir(&ctx.cwd)).transpose()?;
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     match (source_dir, item_dir) {
         (None, None) => Ok(BeginTransitionLocks {
             source: None,
@@ -212,31 +366,13 @@ pub(crate) fn lock_begin_transitions(
             same_journal: false,
         }),
         (Some(src), Some(itm)) => {
-            let src_key = canonical(&src);
-            let itm_key = canonical(&itm);
-            if src_key == itm_key {
-                Ok(BeginTransitionLocks {
-                    source: Some(lock_journal_transition(&src)?),
-                    item: None,
-                    same_journal: true,
-                })
-            } else if src_key < itm_key {
-                let source = lock_journal_transition(&src)?;
-                let item = lock_journal_transition(&itm)?;
-                Ok(BeginTransitionLocks {
-                    source: Some(source),
-                    item: Some(item),
-                    same_journal: false,
-                })
-            } else {
-                let item = lock_journal_transition(&itm)?;
-                let source = lock_journal_transition(&src)?;
-                Ok(BeginTransitionLocks {
-                    source: Some(source),
-                    item: Some(item),
-                    same_journal: false,
-                })
-            }
+            let (source, item) = lock_two_journal_transitions(&src, &itm)?;
+            let same_journal = item.is_none();
+            Ok(BeginTransitionLocks {
+                source: Some(source),
+                item,
+                same_journal,
+            })
         }
     }
 }
@@ -3195,7 +3331,7 @@ fn global_replica(hot: &Path) -> Result<Option<crate::replica::ReplicaIdentity>>
 
 fn ensure_global_replica(hot: &Path) -> Result<crate::replica::ReplicaIdentity> {
     let _identity_lock = lock_journal_file(hot, "replica.lock", "global replica identity")?;
-    let _events = lock_journal_events(hot)?;
+    let _events = lock_journal_events_without_transition_recovery(hot)?;
     if let Some(identity) = global_replica(hot)? {
         return Ok(identity);
     }
@@ -3229,10 +3365,20 @@ fn export_artifacts(ctx: &Ctx, files: &[String], output: &str) -> Result<()> {
         )?;
         (project_id, local)
     };
-    let events = read_events(&hot)?;
-    let records = read_physical_records(&hot)?;
-    let (artifacts, bundled_attachments) =
-        collect_exchange_artifacts(&hot, &events, &records, files)?;
+    let (artifacts, bundled_attachments) = {
+        let (_transition, _events) = if hot.is_dir() {
+            (
+                lock_journal_file_shared(&hot, JOURNAL_TRANSITION_LOCK, "transition")?,
+                lock_journal_file_shared(&hot, JOURNAL_EVENTS_LOCK, "events")?,
+            )
+        } else {
+            (None, None)
+        };
+        ensure_exchange_settled(&hot)?;
+        let events = read_events(&hot)?;
+        let records = read_physical_records(&hot)?;
+        collect_exchange_artifacts(&hot, &events, &records, files)?
+    };
     let bundle = crate::journal_exchange::JournalBundle::new(
         project_id,
         local,
@@ -3371,11 +3517,23 @@ fn collect_exchange_artifacts(
             hot.to_path_buf()
         };
         let path = store_dir.join(&file);
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let bytes = read_bytes_nofollow(&path)?;
         let body = String::from_utf8(bytes).with_context(|| {
             format!("{file} is not UTF-8 text; journal bundles carry Markdown artifacts")
         })?;
+        let digest = crate::journal_exchange::body_digest(&body);
+        if events
+            .iter()
+            .rev()
+            .filter(|event| event.known() && event.file.as_deref() == Some(file.as_str()))
+            .find_map(JournalEvent::redaction)
+            .is_some_and(|last| digest == last.before)
+        {
+            bail!(
+                "{file} has an unapplied redaction; rerun `arc journal redact` to finish \
+                 rewriting it before exporting; export nothing"
+            );
+        }
         for id in attachments::referenced_for_artifact(&body, events, &file) {
             if bundled_attachments.contains_key(&id) {
                 continue;
@@ -3402,7 +3560,6 @@ fn collect_exchange_artifacts(
             bundled_attachments.insert(id, bundled);
         }
         check_evidence_blocks_in(Some(hot), &body, events, &file)?;
-        let digest = crate::journal_exchange::body_digest(&body);
         let recorded = records
             .iter()
             .filter(|record| record.file.as_deref() == Some(file.as_str()))
@@ -4236,6 +4393,7 @@ fn commit_exchange_transaction(hot: &Path) -> Result<()> {
     }
     writable_event_log(hot)?;
     publish_exchange_file(&hot.join("events.jsonl"), pending.events.as_bytes())?;
+    forget_projection(hot);
     verify_prepared_log(hot, &pending.events)?;
     if let Some(commit) = &pending.promotion {
         let events = read_events(hot)?;
@@ -4247,6 +4405,7 @@ fn commit_exchange_transaction(hot: &Path) -> Result<()> {
             &commit.project.join("events.jsonl"),
             commit.events.as_bytes(),
         )?;
+        forget_projection(&commit.project);
         verify_prepared_log(&commit.project, &commit.events)?;
         if !promotion_event_recorded(&read_events(&commit.project)?, &commit.prepared.consumed)? {
             bail!("published consumption event failed replay verification");
@@ -4519,12 +4678,18 @@ fn recover_memory_promotion(project: &Path, filename: &str) -> Result<()> {
     if prepared.global != config::global_journal_dir()? {
         bail!("global journal changed after promotion preparation; recovery refuses");
     }
-    let _source = lock_journal_file_for_exchange(project, JOURNAL_TRANSITION_LOCK, "transition")?;
-    let _destination =
-        lock_journal_file_for_exchange(&prepared.global, JOURNAL_TRANSITION_LOCK, "transition")?;
-    let _source_events = lock_journal_file_for_exchange(project, JOURNAL_EVENTS_LOCK, "events")?;
-    let _destination_events =
-        lock_journal_file_for_exchange(&prepared.global, JOURNAL_EVENTS_LOCK, "events")?;
+    let (_transition_a, _transition_b) = lock_two_journal_files_for_exchange(
+        project,
+        &prepared.global,
+        JOURNAL_TRANSITION_LOCK,
+        "transition",
+    )?;
+    let (_events_a, _events_b) = lock_two_journal_files_for_exchange(
+        project,
+        &prepared.global,
+        JOURNAL_EVENTS_LOCK,
+        "events",
+    )?;
     if !intent.try_exists()? {
         return Ok(());
     }
@@ -4597,6 +4762,10 @@ fn committed_memory_promotion(
 
 /// Ordinary writers settle prepared appends and promotions before taking their lock.
 fn recover_journal_writes(hot: &Path) -> Result<()> {
+    recover_journal_writes_inner(hot, holds_transition_lock(hot))
+}
+
+fn recover_journal_writes_inner(hot: &Path, skip_transition_recovery: bool) -> Result<()> {
     let path = exchange_pending_path(hot);
     // A concurrent writer can finish and remove its intent before this
     // reader opens it. The lock holder rechecks the current transaction.
@@ -4608,21 +4777,37 @@ fn recover_journal_writes(hot: &Path) -> Result<()> {
     if let Some(bytes) = intent {
         let pending: ExchangeTransaction = serde_json::from_slice(&bytes)?;
         if let Some(commit) = &pending.promotion {
-            if promotion_intent(&commit.project, &commit.filename).try_exists()? {
-                recover_memory_promotion(&commit.project, &commit.filename)?;
-            } else {
-                let _source = lock_journal_file_for_exchange(
-                    &commit.project,
-                    JOURNAL_TRANSITION_LOCK,
-                    "transition",
-                )?;
-                let _destination =
-                    lock_journal_file_for_exchange(hot, JOURNAL_TRANSITION_LOCK, "transition")?;
-                let _source_events =
-                    lock_journal_file_for_exchange(&commit.project, JOURNAL_EVENTS_LOCK, "events")?;
-                let _destination_events =
-                    lock_journal_file_for_exchange(hot, JOURNAL_EVENTS_LOCK, "events")?;
-                finish_exchange_transaction(hot)?;
+            if !skip_transition_recovery
+                && !holds_transition_lock(hot)
+                && !holds_transition_lock(&commit.project)
+            {
+                if promotion_intent(&commit.project, &commit.filename).try_exists()? {
+                    recover_memory_promotion(&commit.project, &commit.filename)?;
+                } else {
+                    let (_transition_a, _transition_b) = lock_two_journal_files_for_exchange(
+                        &commit.project,
+                        hot,
+                        JOURNAL_TRANSITION_LOCK,
+                        "transition",
+                    )?;
+                    let (_events_a, _events_b) = lock_two_journal_files_for_exchange(
+                        &commit.project,
+                        hot,
+                        JOURNAL_EVENTS_LOCK,
+                        "events",
+                    )?;
+                    if path.try_exists()? {
+                        let current: ExchangeTransaction =
+                            serde_json::from_slice(&std::fs::read(&path)?)?;
+                        if current.promotion.as_ref().is_some_and(|current| {
+                            current.project == commit.project && current.filename == commit.filename
+                        }) {
+                            finish_exchange_transaction(hot)?;
+                        } else {
+                            ensure_exchange_settled(hot)?;
+                        }
+                    }
+                }
             }
         } else if pending.receipt.is_none() {
             let _events = lock_journal_file_for_exchange(hot, JOURNAL_EVENTS_LOCK, "events")?;
@@ -4635,12 +4820,14 @@ fn recover_journal_writes(hot: &Path) -> Result<()> {
             }
         }
     }
-    let intents = hot.join(".promotions");
-    if intents.is_dir() {
-        for entry in std::fs::read_dir(intents)? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if let Some(filename) = name.strip_suffix(".json") {
-                recover_memory_promotion(hot, filename)?;
+    if !skip_transition_recovery && !holds_transition_lock(hot) {
+        let intents = hot.join(".promotions");
+        if intents.is_dir() {
+            for entry in std::fs::read_dir(intents)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if let Some(filename) = name.strip_suffix(".json") {
+                    recover_memory_promotion(hot, filename)?;
+                }
             }
         }
     }
@@ -5277,11 +5464,10 @@ fn rebind(ctx: &Ctx, from: &str) -> Result<i32> {
         .anchor
         .context("this project has no stable journal anchor to rebind to")?;
     let anchor = anchor.display().to_string();
-    if source == target {
+    if source == target || lock_key(&source) == lock_key(&target) {
         bail!("{} is already this project's journal", source.display());
     }
-    let _source = lock_journal_transition(&source)?;
-    let _target = lock_journal_transition(&target)?;
+    let (_source, _target) = lock_two_journal_transitions(&source, &target)?;
     // Every refusal happens before anything moves, so a rebind either does the
     // whole thing or leaves both journals exactly as they were.
     if !looks_like_a_journal(&source)? {
@@ -8015,6 +8201,30 @@ fn commit_body_and_event(
     event: &JournalEvent,
     images: &[attachments::ValidatedAttachment],
 ) -> Result<()> {
+    let cold = event.storage_at_write.as_deref() == Some("archived");
+    commit_body_and_event_in(
+        ctx,
+        dir,
+        filename,
+        existing_body_digest,
+        new_body,
+        event,
+        images,
+        cold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_body_and_event_in(
+    ctx: &Ctx,
+    dir: &Path,
+    filename: &str,
+    existing_body_digest: Option<String>,
+    new_body: String,
+    event: &JournalEvent,
+    images: &[attachments::ValidatedAttachment],
+    cold: bool,
+) -> Result<()> {
     if filename.len() > MAX_ARTIFACT_FILENAME_BYTES {
         bail!(
             "artifact filename is too long ({} bytes; maximum is {MAX_ARTIFACT_FILENAME_BYTES} bytes)",
@@ -8027,7 +8237,6 @@ fn commit_body_and_event(
     let _events = lock_journal_events(dir)?;
     std::fs::create_dir_all(dir)
         .with_context(|| format!("cannot create archive dir {}", dir.display()))?;
-    let cold = event.storage_at_write.as_deref() == Some("archived");
     let path = if cold {
         archive_dir(dir).join(filename)
     } else {
@@ -8192,8 +8401,7 @@ pub(crate) fn feedback_file(ctx: &Ctx, write: &FeedbackWrite<'_>) -> Result<Feed
                     .unwrap_or_default()
             );
             let path = write.dir.join(&existing_file);
-            let existing_body = std::fs::read_to_string(&path)
-                .with_context(|| format!("cannot read {}", path.display()))?;
+            let existing_body = read_to_string_nofollow(&path)?;
             let existing_digest = crate::journal_exchange::body_digest(&existing_body);
             let new_body = format!("{existing_body}{}", block_bytes(&heading, &content));
 
@@ -9001,16 +9209,19 @@ fn create_artifact(dir: &Path, path: &Path, contents: &str) -> Result<()> {
     let _events = lock_journal_events(dir)?;
     std::fs::create_dir_all(dir)
         .with_context(|| format!("cannot create archive dir {}", dir.display()))?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| {
-            format!(
-                "cannot create {} (an artifact with this second's timestamp already exists)",
-                path.display()
-            )
-        })?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).with_context(|| {
+        format!(
+            "cannot create {} (an artifact with this second's timestamp already exists)",
+            path.display()
+        )
+    })?;
     f.write_all(contents.as_bytes())
         .with_context(|| format!("cannot write {}", path.display()))
 }
@@ -10229,8 +10440,7 @@ fn position(
     let _transition = lock_journal_transition(&dir)?;
     let (dir, path, topic, _kind, storage) = open_position_target(ctx, filename, archived)?;
     let existing = read_events(&dir)?;
-    let artifact_text = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let artifact_text = read_to_string_nofollow(&path)?;
     let resolved = resolve_artifact_entries(&dir, &existing, filename, Some(&artifact_text));
     let amendments = resolved.effective_amendments(&existing, filename);
     // A branch naming a question that was never posed, or an option it never
@@ -10442,15 +10652,7 @@ fn position(
     // Append-only write: O_APPEND places the block at the current end even if
     // another writer added a position since, so concurrent appends never clobber
     // each other the way a read-modify-write would.
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("cannot open {} for append", path.display()))?;
-        f.write_all(block.as_bytes())
-            .with_context(|| format!("cannot append to {}", path.display()))?;
-    }
+    append_raw_nofollow(&path, block.as_bytes())?;
 
     let mut event = prospective;
     event.file = Some(filename.to_string());
@@ -11095,14 +11297,8 @@ fn block_bytes(heading: &str, body: &str) -> String {
 }
 
 fn append_block(path: &Path, heading: &str, body: &str) -> Result<()> {
-    use std::io::Write;
     let block = block_bytes(heading, body);
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .with_context(|| format!("cannot open {} for append", path.display()))?;
-    f.write_all(block.as_bytes())
-        .with_context(|| format!("cannot append to {}", path.display()))
+    append_raw_nofollow(path, block.as_bytes())
 }
 
 /// Pose a question only a person can settle.
@@ -15995,7 +16191,9 @@ fn write_events_locked(
         promotion: None,
     };
     publish_exchange_file(&exchange_pending_path(dir), &serde_json::to_vec(&pending)?)?;
-    finish_exchange_transaction(dir)
+    let result = finish_exchange_transaction(dir);
+    forget_projection(dir);
+    result
 }
 
 const DEFAULT_LANE_TTL: u64 = 2 * 60 * 60;
@@ -17600,6 +17798,16 @@ pub fn claim_artifact(
     because: Option<&str>,
 ) -> Result<i32> {
     let owner = require_claim_identity(ctx)?;
+    let because = match because {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--because must not be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let ttl_seconds = ttl
         .map(crate::commands::parse_duration)
         .transpose()?
@@ -18856,6 +19064,13 @@ fn strip_name_suffix(stem: &str) -> Option<&str> {
 }
 
 pub(crate) fn parse_artifact_name(name: &str) -> Option<(String, String, String)> {
+    if name.contains(['/', '\\', '\0'])
+        || name.contains(REFERENCE_SEPARATOR)
+        || name.contains("..")
+        || name.starts_with('.')
+    {
+        return None;
+    }
     let stem = name.strip_suffix(".md")?;
     // A numeric suffix distinguishes artifacts that derive one name; it names
     // no part of the identity, so it is stripped before the identity is read.
@@ -18903,7 +19118,7 @@ fn first_heading_in_text(text: &str) -> Option<String> {
 }
 
 fn first_heading(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_to_string_nofollow(path).ok()?;
     first_heading_in_text(&text)
 }
 
@@ -19099,8 +19314,7 @@ fn promote_memory(ctx: &Ctx, filename: &str) -> Result<i32> {
         println!("{}", global.join(successor).display());
         return Ok(0);
     }
-    let _source_lock = lock_journal_transition(&project)?;
-    let _destination_lock = lock_journal_transition(&global)?;
+    let (_source_lock, _destination_lock) = lock_two_journal_transitions(&project, &global)?;
     let events = read_events(&project)?;
     if !open_artifact_claims(&events, filename).is_empty() {
         bail!("{filename} carries open claims; release each with `arc claim {filename} --release --outcome paused|abandoned|expired` before promotion");
@@ -19171,9 +19385,8 @@ fn promote_memory(ctx: &Ctx, filename: &str) -> Result<i32> {
     if is_consumed(&events, filename) && !retired {
         bail!("source was consumed outside the pending promotion; recovery refuses");
     }
-    let _source_events = lock_journal_file_for_exchange(&project, JOURNAL_EVENTS_LOCK, "events")?;
-    let _destination_events =
-        lock_journal_file_for_exchange(&global, JOURNAL_EVENTS_LOCK, "events")?;
+    let (_source_events, _destination_events) =
+        lock_two_journal_files_for_exchange(&project, &global, JOURNAL_EVENTS_LOCK, "events")?;
     stage_memory_promotion(&project, filename, &pending)?;
     finish_exchange_transaction(&global)?;
     println!("{}", global.join(successor).display());
@@ -22920,15 +23133,14 @@ fn latest(ctx: &Ctx, topic: &str, kind: Option<&str>, json: bool) -> Result<i32>
             continue;
         };
         let path = dir.join(&found.name);
-        let body = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
+        let body = read_to_string_nofollow(&path)?;
         if !json {
             print!("{body}");
             return Ok(0);
         }
         let resolved = LatestArtifact {
             schema: "arc-journal-latest/1",
-            heading: amended_heading(&events, dir, &found.name),
+            heading: amended_heading_from_body(&Amendments::collect(&events, &found.name), &body),
             consumed: consumption(&events, &found.name),
             file: found.name,
             dir: dir.display().to_string(),
@@ -26305,19 +26517,13 @@ fn consume_many(
             }
             None => (dir.clone(), None, None),
         };
-        let decision_path = if decision_dir.join(artifact).is_file() {
-            decision_dir.join(artifact)
-        } else if archive_dir(&decision_dir).join(artifact).is_file() {
-            archive_dir(&decision_dir).join(artifact)
-        } else {
+        let Some(decision_file) = open_artifact_body_nofollow(&decision_dir, artifact)? else {
             bail!(
                 "no such decision artifact {artifact} in {} or its cold archive",
                 decision_dir.display()
             );
         };
-        let bytes = std::fs::read(&decision_path).with_context(|| {
-            format!("cannot read decision artifact {}", decision_path.display())
-        })?;
+        let decision_digest_value = body_digest_file(decision_file)?;
         // Carry any structured decision basis from the cited decision onto the
         // consumption event, checking consistency with any consumed discussion.
         let foreign_events;
@@ -26389,7 +26595,7 @@ fn consume_many(
         decision_project = other_project;
         decision_project_label = project_label;
         decision_kind = Some(kind);
-        decision_digest = Some(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))));
+        decision_digest = Some(decision_digest_value);
     }
 
     // Atomic preflight: validate every selected artifact before writing any
@@ -27418,7 +27624,8 @@ fn plan_relocation(
         let dest_dir = recorded
             .parent()
             .context("recorded relocation destination has no parent")?;
-        let body_text = std::fs::read_to_string(&recorded).unwrap_or_default();
+        let recorded_bytes = read_bytes_nofollow(&recorded)?;
+        let body_text = String::from_utf8_lossy(&recorded_bytes);
         let planned_attachments =
             attachments::plan_relocation_attachments(hot, events, file, &body_text, dest_dir)?;
         return Ok(RelocationPlan {
@@ -27443,7 +27650,8 @@ fn plan_relocation(
             bail!("conflicting hot and cold bodies for {file}");
         }
     }
-    let body_text = std::fs::read_to_string(&body).unwrap_or_default();
+    let body_bytes = read_bytes_nofollow(&body)?;
+    let body_text = String::from_utf8_lossy(&body_bytes);
     let planned_attachments =
         attachments::plan_relocation_attachments(hot, events, file, &body_text, destination)?;
     let unfinished = pending_storage(events, file).is_some()
@@ -27604,8 +27812,7 @@ fn redact(ctx: &Ctx, file: &str, rewrite: Rewrite, reason: &str, dry_run: bool) 
     let Some(path) = artifact_body_path(&hot, file) else {
         return Err(missing_write_target(&hot, file));
     };
-    let old = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let old = read_to_string_nofollow(&path)?;
     let own: Vec<JournalEvent> = events
         .iter()
         .filter(|event| event.file.as_deref() == Some(file))
@@ -27667,10 +27874,21 @@ fn redact(ctx: &Ctx, file: &str, rewrite: Rewrite, reason: &str, dry_run: bool) 
         .rev()
         .find_map(JournalEvent::redaction)
         .is_some_and(|last| last.before == redaction.before && last.after == redaction.after);
-    if !recorded {
-        append_event(ctx, &hot, &event)?;
+    if recorded {
+        replace_body(&path, &new)?;
+    } else {
+        let cold = path == archive_dir(&hot).join(file);
+        commit_body_and_event_in(
+            ctx,
+            &hot,
+            file,
+            Some(redaction.before.clone()),
+            new,
+            &event,
+            &[],
+            cold,
+        )?;
     }
-    replace_body(&path, &new)?;
     println!(
         "redacted: {file} ({} -> {}); sections: {}",
         redaction.before,
@@ -27881,15 +28099,79 @@ pub(crate) fn ensure_storage_settled(
     Ok(())
 }
 
-fn body_digest(path: &Path) -> Result<String> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        bail!("artifact is not a regular file: {}", path.display());
+fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    Ok(format!(
-        "sha256:{}",
-        hex::encode(Sha256::digest(std::fs::read(path)?))
-    ))
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bytes_nofollow(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_read_nofollow(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return anyhow::anyhow!(
+                "{} is a symbolic link; refusing to follow it",
+                path.display()
+            );
+        }
+        anyhow::Error::new(error).context(format!("cannot read {}", path.display()))
+    })?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(bytes)
+}
+
+fn read_to_string_nofollow(path: &Path) -> Result<String> {
+    let bytes = read_bytes_nofollow(path)?;
+    String::from_utf8(bytes).with_context(|| format!("cannot read {}", path.display()))
+}
+
+fn append_raw_nofollow(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return anyhow::anyhow!(
+                "{} is a symbolic link; refusing to follow it",
+                path.display()
+            );
+        }
+        anyhow::Error::new(error).context(format!("cannot open {} for append", path.display()))
+    })?;
+    if !f.metadata()?.is_file() {
+        bail!(
+            "cannot open {} for append: not a regular file",
+            path.display()
+        );
+    }
+    f.write_all(bytes)
+        .with_context(|| format!("cannot append to {}", path.display()))
+}
+
+fn body_digest(path: &Path) -> Result<String> {
+    let bytes = read_bytes_nofollow(path)?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
 }
 
 /// Digest an already-open regular file handle without re-resolving any path.
@@ -29213,6 +29495,18 @@ mod tests {
         );
         assert_eq!(parse_artifact_name("journal.md"), None);
         assert_eq!(parse_artifact_name("no-suffix"), None);
+        // Traversal segments, path separators, NULs, qualifiers, and leading dots are rejected.
+        for bad in [
+            "../20260717T062830Z-topic-note.md",
+            "sub/20260717T062830Z-topic-note.md",
+            r"sub\20260717T062830Z-topic-note.md",
+            "20260717T062830Z-to..pic-note.md",
+            "20260717T062830Z-topic\0-note.md",
+            "other::20260717T062830Z-topic-note.md",
+            ".20260717T062830Z-topic-note.md",
+        ] {
+            assert_eq!(parse_artifact_name(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

@@ -2013,9 +2013,10 @@ fn attachments_used_in_store(
         {
             continue;
         }
-        if let Ok(body) = std::fs::read_to_string(entry.path()) {
-            used.extend(referenced_for_artifact(&body, events, &name));
-        }
+        let path = entry.path();
+        let body = std::fs::read_to_string(&path)
+            .with_context(|| format!("cannot read surviving artifact {}", path.display()))?;
+        used.extend(referenced_for_artifact(&body, events, &name));
     }
     Ok(used)
 }

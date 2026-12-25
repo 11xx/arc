@@ -1133,6 +1133,7 @@ fn watch_until_reached(
         refresh = follower.wait(due, |line| {
             ledger_notice(line, &store.root, Some(change_ids))
         })?;
+        crate::journal::forget_projections();
         if refresh {
             crate::store::forget_ledger(&store.root);
         }

@@ -42,28 +42,42 @@ pub fn take(ctx: &Ctx, tags: Vec<String>, ttl: Option<String>, json: bool) -> Re
         .unwrap_or(2 * 60 * 60);
     let store = ctx.store()?;
     let _graph = store.lock_graph()?;
-    let states = ctx.load_all_states(&store)?;
-    let now = chrono::Utc::now();
-    let Some(candidate) = ready_candidate(&states, &tags, now) else {
-        return Ok(2);
+    let mut skipped = BTreeSet::new();
+    let (candidate, _transition, now) = loop {
+        let states = ctx.load_all_states(&store)?;
+        let now = chrono::Utc::now();
+        let Some(candidate) = ready_candidate(&states, &tags, now) else {
+            return Ok(2);
+        };
+        let change_id = candidate.change_id.clone();
+        let transition = store.lock_transition(&change_id)?;
+        let fresh = store.state(&change_id)?;
+        let now = chrono::Utc::now();
+        let mut updated = states;
+        updated.insert(change_id.clone(), fresh);
+        let still_ready =
+            ready_candidate(&updated, &tags, now).is_some_and(|c| c.change_id == change_id);
+        if still_ready {
+            let fresh = updated.remove(&change_id).expect("inserted candidate");
+            break (fresh, transition, now);
+        }
+        drop(transition);
+        if !skipped.insert(change_id) {
+            return Ok(2);
+        }
     };
     let displaced = candidate.claim.as_ref().map(|claim| {
         let timing = state::claim_timing_at(claim, now);
         displaced_claim(claim, &timing, None)
     });
-    let mut event = identity_event_at(
-        ctx,
-        &store,
-        &candidate.change_id,
-        now,
-        &owner,
-        Payload::ClaimSet {
-            claim_id: ids::new_identifier(),
-            ttl_seconds,
-            stage_budgets: default_stage_budgets(),
-            displaced,
-        },
-    )?;
+    let payload = Payload::ClaimSet {
+        claim_id: ids::new_identifier(),
+        ttl_seconds,
+        stage_budgets: default_stage_budgets(),
+        displaced,
+    };
+    ensure_append_allowed(&candidate, &payload)?;
+    let mut event = identity_event_at(ctx, &store, &candidate.change_id, now, &owner, payload)?;
     store.append_local_event(&mut event)?;
     if json {
         let state = store.state(&candidate.change_id)?;
@@ -147,7 +161,19 @@ fn claim_inner(
     let now = chrono::Utc::now();
     let mut previous_owner = None;
     let (takeover, because) = match mode {
-        ClaimMode::Standard { takeover, because } => (takeover, because),
+        ClaimMode::Standard { takeover, because } => {
+            let because = match because {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        bail!("--because must not be empty");
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            (takeover, because)
+        }
         // Rescue takes only what its own checks have already found abandoned,
         // so it neither asks for a takeover nor states a reason for one.
         ClaimMode::RequireAbandoned => (false, None),
