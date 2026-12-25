@@ -4264,10 +4264,11 @@ struct SpooledEntry {
 }
 
 impl SpooledEntry {
-    fn read(path: &Path) -> Result<Self> {
+    /// The entry at `path` that held `bytes` when its write was read.
+    fn new(path: &Path, bytes: &[u8]) -> Result<Self> {
         Ok(Self {
             path: std::path::absolute(path)?,
-            digest: body_digest(path)?,
+            digest: events_digest(bytes),
         })
     }
 
@@ -4279,18 +4280,31 @@ impl SpooledEntry {
             .path
             .parent()
             .is_some_and(|dir| dir.ends_with(Path::new(".arc").join(OUTBOX_DIR)));
-        if !in_outbox || body_digest(&self.path).ok().as_ref() != Some(&self.digest) {
+        if !in_outbox {
             return;
         }
-        let removed = std::fs::remove_file(&self.path).and_then(|()| {
-            self.path
-                .parent()
-                .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
-        });
-        if let Err(error) = removed {
+        let retire = || -> Result<()> {
+            match read_bytes_nofollow(&self.path) {
+                Ok(bytes) if events_digest(&bytes) != self.digest => return Ok(()),
+                Ok(_) => std::fs::remove_file(&self.path)?,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(())
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(dir) = self.path.parent() {
+                File::open(dir)?.sync_all()?;
+            }
+            Ok(())
+        };
+        if let Err(error) = retire() {
             eprintln!(
                 "warning: the write spooled in {} is filed, but its entry could not be removed \
-                 ({error}); delete it, or it will be filed again",
+                 ({error:#}); delete it, or it will be filed again",
                 self.path.display()
             );
         }
@@ -4432,6 +4446,9 @@ fn commit_exchange_transaction(hot: &Path) -> Result<()> {
         && (!pending.events.is_empty() || pending.events_basis.is_some())
     {
         bail!("invalid pending journal exchange: carries both full event log and delta");
+    }
+    if pending.spooled.is_some() && pending.staged_events().is_empty() {
+        bail!("invalid pending journal exchange: files an outbox entry without its event");
     }
     if let Some(delta) = &pending.events_delta {
         validate_prepared_delta(hot, delta)?;
@@ -5443,7 +5460,7 @@ fn spool(ctx: &Ctx, promote: bool) -> Result<i32> {
         for path in &paths {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             match read_spooled(path) {
-                Ok(spooled) => println!(
+                Ok((spooled, _)) => println!(
                     "  {name}  {}  {}",
                     spooled.event.event,
                     spooled.filename.as_deref().unwrap_or_else(|| spooled
@@ -5483,15 +5500,15 @@ fn promote_outbox(ctx: &Ctx, paths: &[PathBuf]) -> Result<()> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         // A file arc cannot read is reported and left where it is: deleting a
         // write nobody could file would destroy the only copy of it.
-        let spooled = match read_spooled(path) {
-            Ok(spooled) => spooled,
+        let (spooled, entry) = match read_spooled(path) {
+            Ok(read) => read,
             Err(error) => {
                 println!("kept {name}: {error:#}");
                 kept += 1;
                 continue;
             }
         };
-        match promote_one(ctx, &journal, path, &spooled, promoter.as_deref()) {
+        match promote_one(ctx, &journal, entry, &spooled, promoter.as_deref()) {
             Ok(filed) => {
                 println!("promoted {name}{filed}");
                 promoted += 1;
@@ -5557,7 +5574,8 @@ pub fn waiting_spool(worktree: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     (!paths.is_empty()).then_some((dir, paths))
 }
 
-fn read_spooled(path: &Path) -> Result<SpooledWrite> {
+/// The write an outbox entry holds, and the entry as it was read.
+fn read_spooled(path: &Path) -> Result<(SpooledWrite, SpooledEntry)> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let spooled: SpooledWrite = serde_json::from_str(&text)
@@ -5578,19 +5596,19 @@ fn read_spooled(path: &Path) -> Result<SpooledWrite> {
     for attachment in &spooled.attachments {
         attachment.validate_and_decode()?;
     }
-    Ok(spooled)
+    let entry = SpooledEntry::new(path, text.as_bytes())?;
+    Ok((spooled, entry))
 }
 
 /// File one spooled write through the recoverable journal transaction.
 fn promote_one(
     ctx: &Ctx,
     journal: &Path,
-    entry: &Path,
+    retired: SpooledEntry,
     spooled: &SpooledWrite,
     promoter: Option<&str>,
 ) -> Result<String> {
     let mut filed = String::new();
-    let retired = SpooledEntry::read(entry)?;
     // The identity is carried verbatim: promotion records who filed the write,
     // never who moved it. The promoting caller is named beside it.
     let mut event = spooled.event.clone();
@@ -5644,6 +5662,7 @@ fn promote_one(
             journal,
             std::slice::from_ref(&event),
             Some(retired),
+            FailedAppend::WithdrawIntent,
             &events,
         )?;
     }
@@ -9936,7 +9955,16 @@ fn log_line(
                 println!("{existing}");
                 return Ok(());
             }
-            append_event(ctx, &dir, &event)
+            // The outbox takes a write this journal cannot, so none stays here.
+            bind_before_append(ctx, &dir);
+            let events = lock_journal_events(&dir)?;
+            commit_events_locked(
+                &dir,
+                std::slice::from_ref(&event),
+                None,
+                FailedAppend::WithdrawIntent,
+                &events,
+            )
         });
     match written {
         Ok(()) => Ok(0),
@@ -17011,13 +17039,24 @@ fn write_events_locked(
     records: &[JournalEvent],
     events: &JournalTransitionLock,
 ) -> Result<()> {
-    commit_events_locked(dir, records, None, events)
+    commit_events_locked(dir, records, None, FailedAppend::KeepIntent, events)
+}
+
+/// What an append that could not touch the log leaves behind.
+enum FailedAppend {
+    /// The intent holds the whole write, and the next journal write
+    /// completes it.
+    KeepIntent,
+    /// The caller still holds the write in an outbox entry, or puts it in
+    /// one, so an intent here would file it a second time.
+    WithdrawIntent,
 }
 
 fn commit_events_locked(
     dir: &Path,
     records: &[JournalEvent],
     spooled: Option<SpooledEntry>,
+    on_failure: FailedAppend,
     _events: &JournalTransitionLock,
 ) -> Result<()> {
     let delta = prepare_events_delta(dir, records)?;
@@ -17027,16 +17066,21 @@ fn commit_events_locked(
         attachments: Vec::new(),
         events: String::new(),
         events_basis: None,
-        events_delta: Some(delta),
+        events_delta: Some(delta.clone()),
         receipt: None,
         promotion: None,
         spooled,
     };
-    publish_exchange_file(&exchange_pending_path(dir), &serde_json::to_vec(&pending)?)?;
-    // A failure keeps the intent: it holds the whole write, and the next
-    // journal write completes it.
+    let pending_path = exchange_pending_path(dir);
+    publish_exchange_file(&pending_path, &serde_json::to_vec(&pending)?)?;
     let result = finish_exchange_transaction(dir);
     forget_projection(dir);
+    if result.is_err()
+        && matches!(on_failure, FailedAppend::WithdrawIntent)
+        && log_matches_delta_basis(dir, &delta)
+    {
+        cleanup_exchange_transaction(&pending_path, None, |_| Ok(()))?;
+    }
     result
 }
 
@@ -31975,7 +32019,7 @@ mod durability_and_naming_tests {
                 events_delta: Some(prepare_events_delta(&journal, &[event]).unwrap()),
                 receipt: None,
                 promotion: None,
-                spooled: Some(SpooledEntry::read(path).unwrap()),
+                spooled: Some(SpooledEntry::new(path, b"one write\n").unwrap()),
             };
             publish_exchange_file(
                 &exchange_pending_path(&journal),
@@ -31989,6 +32033,17 @@ mod durability_and_naming_tests {
         assert_eq!(read_events(&journal).unwrap().len(), 1);
         assert!(!entry.exists());
         assert!(twin.exists(), "an identical entry is another write");
+
+        // Without its event an entry is the only copy of its write.
+        interrupt(&twin);
+        let pending = exchange_pending_path(&journal);
+        let mut damaged: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+        damaged.as_object_mut().unwrap().remove("events_delta");
+        std::fs::write(&pending, damaged.to_string()).unwrap();
+        assert!(recover_journal_writes(&journal).is_err());
+        assert!(twin.exists());
+        std::fs::remove_file(&pending).unwrap();
 
         // An entry rewritten since, or a path outside an outbox, stays.
         interrupt(&twin);

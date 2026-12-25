@@ -12204,6 +12204,36 @@ fn identical_writes_spooled_in_one_second_are_both_filed() {
     assert_ne!(events[0]["file"], events[1]["file"]);
 }
 
+/// A log line the journal refuses goes to the outbox alone. An intent left
+/// beside it would file the line a second time once the log is writable.
+#[test]
+fn a_line_diverted_from_a_read_only_log_is_filed_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let line = |text: &str| {
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "log", "sealed", text]),
+        )
+    };
+    line("before");
+    let dir = journal_dir(&repo);
+    let log = dir.join("events.jsonl");
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o444)).unwrap();
+    let diverted = line("diverted");
+    assert!(diverted.contains("spooled:"), "{diverted}");
+    assert!(!dir.join("exchange/pending.json").exists());
+
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    line("after");
+    stdout(repo.arc(&repo.root).args(["journal", "spool", "--promote"]));
+    let messages: Vec<_> = journal_events(&dir)
+        .iter()
+        .map(|event| event["message"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(messages, ["before", "after", "diverted"]);
+}
+
 /// A spool file arc cannot read is the only copy of that write, so it is
 /// reported and left where it is rather than dropped.
 #[test]
