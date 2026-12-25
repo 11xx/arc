@@ -4603,17 +4603,24 @@ fn validate_prepared_delta(hot: &Path, delta: &EventsDelta) -> Result<()> {
 }
 
 /// Apply `delta` to `hot/events.jsonl` using a positioned write (never
-/// `O_APPEND`) and `sync_data()`. If writing fails before completion, the file
-/// is truncated back to `delta.basis_len` and synced so no torn tail remains.
+/// `O_APPEND`) and `sync_data()` (or `sync_all()` plus directory `sync_all()`
+/// when creating or initializing from an empty basis). If writing fails before
+/// completion, the file is truncated back to `delta.basis_len` and synced so no
+/// torn tail remains.
 fn apply_events_delta(hot: &Path, delta: &EventsDelta) -> Result<()> {
     let path = hot.join("events.jsonl");
     let existed = path.try_exists()?;
+    let sync_full = !existed || delta.basis_len == 0;
     apply_events_delta_to_path(&path, delta, |file, bytes| {
         use std::io::Write as _;
         file.write_all(bytes)?;
-        file.sync_data()
+        if sync_full {
+            file.sync_all()
+        } else {
+            file.sync_data()
+        }
     })?;
-    if !existed {
+    if sync_full {
         File::open(hot)
             .with_context(|| format!("cannot fsync {}", hot.display()))?
             .sync_all()
@@ -4655,8 +4662,12 @@ fn apply_events_delta_to_path(
             );
         }
     } else {
-        file.sync_data()
-            .with_context(|| format!("cannot sync {}", path.display()))?;
+        if delta.basis_len == 0 {
+            file.sync_all()
+        } else {
+            file.sync_data()
+        }
+        .with_context(|| format!("cannot sync {}", path.display()))?;
     }
     let final_len = file
         .metadata()
@@ -4675,13 +4686,42 @@ fn apply_events_delta_to_path(
 }
 
 fn writable_event_log(hot: &Path) -> Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(hot.join("events.jsonl"))
-        .with_context(|| format!("cannot open {}", hot.join("events.jsonl").display()))?;
-    Ok(())
+    let path = hot.join("events.jsonl");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                bail!("{} is not a regular file", path.display());
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(false).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = opts
+                .open(&path)
+                .with_context(|| format!("cannot open {}", path.display()))?;
+            if !file.metadata()?.is_file() {
+                bail!("{} is not a regular file", path.display());
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let probe = hot.join(format!(".events-writable-{}.tmp", ulid::Ulid::new()));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .with_context(|| format!("cannot open {}", path.display()))?;
+            std::fs::remove_file(&probe)
+                .with_context(|| format!("cannot remove probe {}", probe.display()))?;
+            Ok(())
+        }
+        Err(error) => {
+            Err(anyhow::Error::new(error).context(format!("cannot stat {}", path.display())))
+        }
+    }
 }
 
 fn verify_prepared_log(hot: &Path, expected: &str) -> Result<()> {
@@ -31464,8 +31504,9 @@ mod durability_and_naming_tests {
     use super::{
         apply_events_delta, apply_events_delta_to_path, archive_dir, body_digest, events_digest,
         exchange_pending_path, forget_projection, lock_journal_events, parse_artifact_name,
-        prepare_events_delta, publish_body_and_events_locked, read_events, EventsDelta,
-        ExchangeTransaction, JournalEvent, JOURNAL_SCHEMA, PROJECTED, STRICT_PROJECTED,
+        prepare_events_delta, publish_body_and_events_locked, read_events, writable_event_log,
+        EventsDelta, ExchangeTransaction, JournalEvent, JOURNAL_SCHEMA, PROJECTED,
+        STRICT_PROJECTED,
     };
     use std::io::{Error, ErrorKind, Write as _};
     use std::sync::Arc;
@@ -31771,5 +31812,18 @@ mod durability_and_naming_tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&key));
+    }
+
+    #[test]
+    fn writable_event_log_does_not_precreate_empty_events_jsonl() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        writable_event_log(dir).unwrap();
+        assert!(!dir.join("events.jsonl").exists());
+        let leftover_probes: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftover_probes.is_empty(), "{leftover_probes:?}");
     }
 }

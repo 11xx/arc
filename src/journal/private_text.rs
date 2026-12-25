@@ -157,9 +157,17 @@ impl Scanner {
                 .next_back()
                 .is_some_and(|c| c.is_ascii_alphanumeric())
             {
-                continue;
+                let Some((head, rest)) = run.split_once(':') else {
+                    continue;
+                };
+                if rest.starts_with(':') {
+                    continue;
+                }
+                start += head.len() + 1;
+                run = rest;
             }
-            let followed_by_alnum = scan_network[start + run.len()..]
+            let after_run = &scan_network[start + run.len()..];
+            let followed_by_alnum = after_run
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric());
@@ -169,17 +177,28 @@ impl Scanner {
                 };
                 run = prefix;
             }
+            let followed_by_path_delim =
+                followed_by_alnum || after_run.starts_with(['.', '-', '_', '/', '\\']);
             if run.matches(':').count() >= 2 {
                 let parsed = run
                     .parse::<Ipv6Addr>()
                     .ok()
                     .map(|address| (run, address))
                     .or_else(|| {
-                        let trimmed = run.strip_suffix(':')?;
-                        trimmed
-                            .parse::<Ipv6Addr>()
-                            .ok()
-                            .map(|address| (trimmed, address))
+                        if let Some(trimmed) = run.strip_suffix(':') {
+                            trimmed
+                                .parse::<Ipv6Addr>()
+                                .ok()
+                                .map(|address| (trimmed, address))
+                        } else if followed_by_path_delim {
+                            let (trimmed, _) = run.rsplit_once(':')?;
+                            trimmed
+                                .parse::<Ipv6Addr>()
+                                .ok()
+                                .map(|address| (trimmed, address))
+                        } else {
+                            None
+                        }
                     })
                     .filter(|(_, address)| private_v6(*address));
                 if let Some((candidate, _)) = parsed {
@@ -505,13 +524,25 @@ mod tests {
             scanner.strip("scp fd12:3456::1:C:\\Users\\bob\\notes.md\n"),
             "scp [private address]:[local path]\n"
         );
+        assert_eq!(
+            scanner.strip("ipv6:fd12:3456::1 via:fd12:3456::1 node1:fd12:3456::\n"),
+            "ipv6:[private address] via:[private address] node1:[private address]\n"
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456::1:deadbeef.txt\n"),
+            "scp [private address]:deadbeef.txt\n"
+        );
+        assert_eq!(
+            scanner.strip("scp fd12:3456::1:20261225-notes.md\n"),
+            "scp [private address]:20261225-notes.md\n"
+        );
     }
 
     #[test]
     fn ipv6_colon_handling_avoids_over_redacting_normal_colons() {
         let scanner = Scanner::new(Vec::<PathBuf>::new());
         for text in [
-            "fd12::foo and fd12:3456::status and fe80::new",
+            "ipv6::new and fd12::foo and fd12:3456::status and fe80::new",
             "std::fs::read and a:b:c and fd12:3456::1::",
             "café:\\Users\\bob\\notes.md and é:\\Users\\bob\\x",
         ] {
