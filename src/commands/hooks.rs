@@ -181,11 +181,17 @@ fn comment_prefix(cwd: &Path, git_editor: Option<&str>, body: &str) -> Option<St
     if git_editor == Some(":") {
         return None;
     }
-    let configured = ["core.commentString", "core.commentChar"]
-        .iter()
-        .find_map(|key| gitio::git(cwd, &["config", "--get", key]).ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    // The two keys name one setting, so Git takes whichever it read last.
+    let configured = gitio::git(
+        cwd,
+        &["config", "--get-regexp", r"^core\.comment(char|string)$"],
+    )
+    .ok()
+    .and_then(|listed| {
+        let (_, value) = listed.lines().last()?.split_once(' ')?;
+        Some(value.trim().to_string())
+    })
+    .filter(|value| !value.is_empty());
     match configured {
         Some(value) if value != "auto" => Some(value),
         Some(_) => Some(automatic_comment_prefix(body)),
@@ -510,6 +516,29 @@ diff --git a/a.rs b/a.rs\n";
             assert_eq!(
                 insert_commit_msg_trailer(body, trailer, comment.as_deref()),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn the_comment_marker_git_reads_last_wins_under_either_name() {
+        let dir = tempfile::tempdir().unwrap();
+        gitio::git(dir.path(), &["init", "-q"]).unwrap();
+        let config = dir.path().join(".git/config");
+        let base = std::fs::read_to_string(&config).unwrap();
+        for (first, last) in [
+            ("commentString", "commentChar"),
+            ("commentChar", "commentString"),
+        ] {
+            std::fs::write(
+                &config,
+                format!("{base}[core]\n\t{first} = %\n\t{last} = \";\"\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                comment_prefix(dir.path(), None, "").as_deref(),
+                Some(";"),
+                "{last} is read last"
             );
         }
     }

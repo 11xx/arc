@@ -1023,11 +1023,11 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
             }
             continue;
         }
-        // A regular file the fix added, or wrote in place of a symlink, and
-        // later emptied (or reduced to whitespace-only when the fix wrote
-        // non-whitespace content) fails closed as reverted rather than
-        // silently surviving.
-        if !is_regular_blob_mode(&entry.old_mode)
+        // A regular file the fix added, wrote in place of a symlink, or gave
+        // another mode, and later emptied (or reduced to whitespace-only when
+        // the fix left non-whitespace content) fails closed as reverted rather
+        // than silently surviving. No changed lines exist to track in it.
+        if (!is_regular_blob_mode(&entry.old_mode) || entry.old_oid == entry.new_oid)
             && is_regular_blob_mode(&entry.new_mode)
             && is_regular_blob_mode(head_mode)
             && head_oid != entry.new_oid
@@ -7887,6 +7887,27 @@ mod tests {
             let emptied = commit_file(&root, "sym.rs", "", "chore: empty sym");
             assert_eq!(
                 fix_survives_in_head(&root, &fix_regular, &emptied),
+                FixSurvival::Reverted { by: Some(emptied) }
+            );
+
+            // 7. A script the fix only made executable, later emptied.
+            use std::os::unix::fs::PermissionsExt;
+            commit_file(&root, "run.sh", "echo ok\n", "feat: add script");
+            std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            gitio::git(&root, &["commit", "-qam", "fix: make script executable"]).unwrap();
+            let fix_mode = gitio::git(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            let edited = commit_file(&root, "run.sh", "echo fine\n", "chore: reword");
+            assert_eq!(
+                fix_survives_in_head(&root, &fix_mode, &edited),
+                FixSurvival::Survives
+            );
+            let emptied = commit_file(&root, "run.sh", "", "chore: empty script");
+            assert_eq!(
+                fix_survives_in_head(&root, &fix_mode, &emptied),
                 FixSurvival::Reverted { by: Some(emptied) }
             );
         }
