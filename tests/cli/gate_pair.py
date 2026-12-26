@@ -72,7 +72,8 @@ def project(command, extra="", prep=None, lock=False, toolchain=False):
     env = dict(HOME=str(home), PATH="/usr/bin", ARC_SANDBOX=str(home), ARC_ACTOR="tester",
                ARC_HARNESS="test", ARC_SESSION="fixture", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL="/dev/null", XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home),
-               XDG_DATA_HOME=str(home), TMPDIR=str(case / "tmp"), CANARY="outside")
+               XDG_DATA_HOME=str(home), TMPDIR=str(case / "tmp"), CANARY="outside",
+               ARC_TEST_PAIR_LOAD_AND_CORES="[2,1]")
     call("git", "init", "-q", "-b", "master", "--template=")
     call("git", "config", "user.name", "Tester")
     call("git", "config", "user.email", "tester@fixture.local")

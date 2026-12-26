@@ -2464,6 +2464,26 @@ fn pair_admission_refusal_keeps_both_sides_unexecuted() {
         .all(|a| a["status"] == "skipped"));
 }
 
+/// Load above twice the core count must stop both sides before setup.
+#[cfg(debug_assertions)]
+#[test]
+fn pair_load_pressure_keeps_both_sides_unexecuted() {
+    let repo = declared("true");
+    let (id, _, _) = change_with_patchset(&repo, "overloaded");
+    let preview = json_stdout(pair_request(&repo, &id).arg("--preview"));
+    let result = pair_refusal(
+        pair_request(&repo, &id)
+            .env("ARC_TEST_PAIR_LOAD_AND_CORES", "[2.01,1]")
+            .args(["--execute", preview["token"].as_str().unwrap()]),
+    );
+    assert_eq!(result["stop"], "load pressure", "{result}");
+    let attempts = result["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts
+        .iter()
+        .all(|a| a["status"] == "skipped" && a["phase"].is_null()));
+}
+
 /// An inherited Landlock domain can deny namespace setup. No fallback may
 /// invoke the project directly in the caller's checkout or shared temporary root.
 #[test]
@@ -2475,7 +2495,9 @@ fn pair_requires_the_private_namespace_before_running_project_code() {
     let preview = json_stdout(pair_request(&repo, &id).arg("--preview"));
     let before = tree_bytes(&repo.root);
     let result = json_stdout_any_status(
-        pair_request(&repo, &id).args(["--execute", preview["token"].as_str().unwrap()]),
+        pair_request(&repo, &id)
+            .env("ARC_TEST_PAIR_LOAD_AND_CORES", "[2,1]")
+            .args(["--execute", preview["token"].as_str().unwrap()]),
     );
     if result["stop"].is_null() {
         assert!(

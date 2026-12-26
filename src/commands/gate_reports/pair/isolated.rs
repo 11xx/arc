@@ -49,6 +49,18 @@ pub(super) fn tools() -> Result<Value> {
     Ok(json!({"tools":identities, "wrapper":digest(&WRAPPER), "arch":std::env::consts::ARCH}))
 }
 
+fn load_and_cores() -> Result<(f64, u64)> {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("ARC_TEST_PAIR_LOAD_AND_CORES") {
+        return serde_json::from_str(&raw).context("invalid test pair load and core count");
+    }
+    let host = crate::verification_timing::host_at_start();
+    Ok((
+        host.load_average.context("missing load")?[0],
+        host.core_count.context("missing cores")?,
+    ))
+}
+
 fn pressure(path: &Path) -> Result<()> {
     let mut space = std::mem::MaybeUninit::uninit();
     // SAFETY: fstatvfs initializes its output on success and the directory
@@ -63,12 +75,8 @@ fn pressure(path: &Path) -> Result<()> {
         space.f_bavail.saturating_mul(space.f_frsize) >= 2 * SOURCE,
         "scratch pressure"
     );
-    let host = crate::verification_timing::host_at_start();
-    ensure!(
-        host.load_average.context("missing load")?[0]
-            <= 2.0 * host.core_count.context("missing cores")? as f64,
-        "load pressure"
-    );
+    let (load, cores) = load_and_cores()?;
+    ensure!(load <= 2.0 * cores as f64, "load pressure");
     Ok(())
 }
 
