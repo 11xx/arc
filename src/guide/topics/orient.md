@@ -136,7 +136,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     queue, deferrals, journal backlog, forks, unowned refs/worktrees, and
     worktree usage. An open change's worktree row counts its uncommitted and
     untracked entries: that work is in no patchset, so read it before taking
-    the change over.
+    the change over. If Git cannot read the worktree, its path cannot be
+    examined or a file occupies it, catchup reports `uncommitted work unread`
+    and withholds abandonment and cleanup advice. A missing path or a file
+    in place of a parent directory counts as an absent worktree.
     Takeover: `arc claim <change> --take`; release: `arc claim --release
     [--outcome paused|abandoned|expired]` and `arc hold <change> --release`.
     Statusline: `arc status --line` (text). Folds: `arc is-blocked --json`,

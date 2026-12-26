@@ -1,4 +1,5 @@
 use super::*;
+use crate::gitio::listing::{worktree_path, WorktreePath};
 
 pub fn build(
     state: &ChangeState,
@@ -161,7 +162,7 @@ pub fn prefetch_listing<'a>(cwd: &Path, states: impl Iterator<Item = &'a ChangeS
             .worktree
             .as_deref()
             .map(Path::new)
-            .filter(|worktree| worktree.exists())
+            .filter(|worktree| worktree_path(worktree) == WorktreePath::Directory)
         {
             wanted.worktrees.push(worktree.to_path_buf());
         }
@@ -268,7 +269,7 @@ pub(super) fn build_at_with_shape_and_footprint(
             .worktree
             .as_deref()
             .map(Path::new)
-            .filter(|worktree| worktree.exists())
+            .filter(|worktree| worktree_path(worktree) == WorktreePath::Directory)
             .map(|worktree| gitio::is_clean(worktree).map(|clean| !clean))
             .transpose()?
     };

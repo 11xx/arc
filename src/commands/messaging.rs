@@ -2228,6 +2228,15 @@ pub fn catchup(
                 usage.untracked_files = Some(untracked);
             }
         }
+        // Git can mark an inaccessible checkout prunable, leaving its
+        // owner in the unknown inventory rows instead of the status batch.
+        for usage in worktrees.iter_mut().flat_map(|found| &mut found.unknown) {
+            if gitio::listing::worktree_path(Path::new(&usage.path))
+                == gitio::listing::WorktreePath::Unreadable
+            {
+                usage.reason.insert_str(0, "uncommitted work unread, ");
+            }
+        }
         let inbox_and_reports = inbox_and_reports.map(|(mut inbox, reports)| {
             if let Some(unowned) = unowned {
                 inbox.absorb_unowned(unowned);

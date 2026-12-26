@@ -256,6 +256,38 @@ fn an_unreadable_directory_leaves_only_its_worktree_unanswered() {
     answers(0o400);
 }
 
+/// A literal backslash and the next escape occupy separate pairs in Git's
+/// quoted path. Removing a tab must preserve the literal t that follows it.
+#[test]
+fn drift_preserves_absorption_across_a_tab_after_a_backslash() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let base = gitio::head(root).unwrap();
+    let (left, right) = ("a\\\tt", "a\\t");
+    fixture.switch(&["-c", "side"]);
+    let head = fixture.commit(left, "same\n");
+    fixture.switch(&["master"]);
+    let target = fixture.commit(right, "same\n");
+
+    // Git cherry computes patch IDs with raw paths. The patch-id command
+    // hashes the spelling it receives, so supply those same raw paths.
+    let patch_id = |name: &str| {
+        let patch = format!(
+            "diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+same\n"
+        );
+        let id = git_piped(root, &["patch-id", "--stable"], patch.as_bytes()).unwrap();
+        assert!(!id.is_empty());
+        id
+    };
+    assert_eq!(patch_id(left), patch_id(right));
+    assert_eq!(
+        git(root, &["cherry", &target, &head]).unwrap(),
+        format!("- {head}")
+    );
+    let range = pair(&base, &head);
+    assert!(drifts(root, &target, &BTreeSet::from([range.clone()]))[&range].shares_a_path);
+}
+
 /// Claim: each drift answers what `rev-list --count` answers for its base,
 /// and `shares_a_path` is true wherever `git cherry` finds an absorbed
 /// commit, whatever either side did to the paths afterwards. Rejects judging

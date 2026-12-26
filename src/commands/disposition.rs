@@ -266,8 +266,10 @@ impl<'a> GitCache<'a> {
             return false;
         };
         let path = Path::new(worktree);
-        if !path.is_dir() {
-            return false;
+        match gitio::listing::worktree_path(path) {
+            gitio::listing::WorktreePath::Absent => return false,
+            gitio::listing::WorktreePath::Unreadable => return true,
+            gitio::listing::WorktreePath::Directory => {}
         }
         // A worktree that cannot be read may hold work.
         let dirt = gitio::listing::dirt(path).map_or_else(|| gitio::worktree_dirt(path), Ok);

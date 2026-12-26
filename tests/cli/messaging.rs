@@ -2746,6 +2746,73 @@ fn catchup_names_uncommitted_work_in_an_open_change_worktree() {
     );
 }
 
+fn absorbed_worktree(repo: &Repo) -> (PathBuf, String) {
+    let opened = stdout(repo.arc(&repo.root).args(["begin", "absorbed"]));
+    let id = opened_change_id(&opened);
+    let worktree = repo.home.join(".worktrees/repo-absorbed");
+    repo.commit(&worktree, "feature", "same\n", "feat: original");
+    repo.commit(&repo.root, "feature", "same\n", "feat: equivalent");
+    (worktree, format!("arc close {id} --abandoned --cleanup"))
+}
+
+/// An absorbed branch can still hold edits behind an inaccessible parent.
+#[test]
+fn catchup_withholds_cleanup_when_the_worktree_cannot_be_reached() {
+    use std::os::unix::fs::PermissionsExt;
+    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+    assert!(uid.status.success(), "{uid:?}");
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipping unreachable worktree: root bypasses directory permissions");
+        return;
+    }
+
+    struct Restore<'a>(&'a Path, fs::Permissions);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            fs::set_permissions(self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    let repo = Repo::new();
+    let (worktree, cleanup) = absorbed_worktree(&repo);
+    fs::write(worktree.join("feature"), "unfinished\n").unwrap();
+    let parent = worktree.parent().unwrap();
+    let _restore = Restore(parent, fs::metadata(parent).unwrap().permissions());
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(!text.contains(&cleanup), "{text}");
+    assert!(text.contains("uncommitted work unread"), "{text}");
+}
+
+/// A missing directory permits cleanup advice. A file at the recorded path
+/// needs inspection, even when Git has forgotten the checkout.
+#[test]
+fn catchup_distinguishes_a_removed_worktree_from_a_replaced_one() {
+    let repo = Repo::new();
+    let (worktree, cleanup) = absorbed_worktree(&repo);
+    git(
+        &repo.root,
+        &["worktree", "remove", worktree.to_str().unwrap()],
+    );
+    let catchup = || stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    let missing = catchup();
+    assert!(missing.contains(&cleanup), "{missing}");
+    assert!(!missing.contains("uncommitted work unread"), "{missing}");
+
+    fs::write(&worktree, "unexpected content\n").unwrap();
+    let replaced = catchup();
+    assert!(!replaced.contains(&cleanup), "{replaced}");
+    assert!(replaced.contains("uncommitted work unread"), "{replaced}");
+
+    let parent = worktree.parent().unwrap();
+    fs::remove_file(&worktree).unwrap();
+    fs::remove_dir(parent).unwrap();
+    fs::write(parent, "a file in place of the parent\n").unwrap();
+    let absent = catchup();
+    assert!(absent.contains(&cleanup), "{absent}");
+    assert!(!absent.contains("uncommitted work unread"), "{absent}");
+}
+
 #[test]
 fn catchup_thread_refuses_explicit_projection_failures() {
     let repo = Repo::new();

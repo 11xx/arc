@@ -322,6 +322,24 @@ pub(super) fn merge_base(cwd: &Path, a: &str, b: &str) -> Option<String> {
     with(cwd, |answers| answers.merge_bases.get(&pair(a, b)).cloned())
 }
 
+/// Only a missing path or a non-directory ancestor rules out a checkout.
+/// Unexpected content at the recorded path itself still needs inspection.
+#[derive(PartialEq, Eq)]
+pub(crate) enum WorktreePath {
+    Directory,
+    Absent,
+    Unreadable,
+}
+
+pub(crate) fn worktree_path(path: &Path) -> WorktreePath {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match path.metadata() {
+        Ok(meta) if meta.is_dir() => WorktreePath::Directory,
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory) => WorktreePath::Absent,
+        _ => WorktreePath::Unreadable,
+    }
+}
+
 pub(super) fn is_clean(worktree: &Path) -> Option<bool> {
     dirt(worktree).map(|dirt| dirt == (0, 0))
 }
@@ -683,14 +701,27 @@ fn touched<'a>(
 
 /// A listed path without its white space, printed or escaped in quotes.
 fn without_white_space(path: &str) -> String {
-    let mut path: String = path.split_whitespace().collect();
-    if path.starts_with('"') {
-        for escape in ["\\t", "\\n", "\\v", "\\f", "\\r"] {
-            path = path.replace(escape, "");
+    let Some(quoted) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return path.split_whitespace().collect();
+    };
+    let mut chars = quoted.chars();
+    let mut name = String::with_capacity(quoted.len());
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            // Consume each escape once, including a literal backslash.
+            match chars.next() {
+                Some('t' | 'n' | 'v' | 'f' | 'r') => continue,
+                Some(escaped) => {
+                    name.push('\\');
+                    name.push(escaped);
+                }
+                None => name.push('\\'),
+            }
+        } else if !ch.is_whitespace() {
+            name.push(ch);
         }
-        path = path.trim_matches('"').to_string();
     }
-    path
+    name
 }
 
 fn read_drifts(cwd: &Path, target: &str, pairs: &BTreeSet<Pair>) -> Option<HashMap<Pair, Drift>> {
