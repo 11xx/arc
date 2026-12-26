@@ -67,10 +67,12 @@
     every figure with its quantity kind, accounting basis, status and
     reasons, labels a dollar figure a harness-calculated estimate on the
     basis shown beside it, and says the figures are shared by the change's
-    commits. It carries no commit subject or change title. Its text passes
-    the portability check retained cost facts pass: a line with a path
-    separator or a control character is refused, so no path, session link or
-    raw error text reaches a note. Rerunning replaces each note with a newer
+    commits. It carries no commit subject or change title. For unmeasured
+    T3 delegates it gives only the advisory count across associated threads,
+    without a bind command or thread link. A line containing a path separator,
+    tilde or control character fails the portability check for retained cost
+    facts. The refusal names the section and line number without quoting the
+    line. Rerunning replaces each note with a newer
     read, so a figure written while a session was still running completes on
     refresh. `--all` refreshes every commit that already holds an arc-cost
     note, wherever a newer read changes its text beyond the opening time,

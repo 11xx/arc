@@ -1,6 +1,25 @@
 use super::*;
 
-/// What one read of a target yields: the `arc-cost/1` document, and the
+/// The report destination determines how to name accounting domains and
+/// whether to include private binding instructions in assignment reasons.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::commands) enum CostOutput {
+    Json,
+    Text,
+    Note,
+}
+
+impl CostOutput {
+    pub(in crate::commands) fn show(json: bool) -> Self {
+        if json {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// What one read of a target yields: the cost report, and the
 /// facts that map a role to the sessions behind it.
 pub(in crate::commands) struct CostView {
     pub report: Value,
@@ -18,7 +37,7 @@ pub fn show_cost(ctx: &Ctx, query: &CostQuery, json: bool, detail: bool) -> Resu
     use std::io::Write;
     let assembled = assemble(ctx, query, &Backends::default())?;
     let view = assembled.view();
-    let render = Render::new(&assembled, &view);
+    let render = Render::new(&assembled, &view, CostOutput::show(json));
     let frame = render.frame();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     if json {
@@ -125,10 +144,11 @@ pub(in crate::commands) fn read_cost(
     target: &str,
     prices: Option<&std::path::Path>,
     backends: &Backends,
+    output: CostOutput,
 ) -> Result<CostView> {
     let mut query = CostQuery::target(target);
     query.prices = prices.map(std::path::Path::to_path_buf);
-    assemble(ctx, &query, backends)?.into_view()
+    assemble(ctx, &query, backends)?.into_view(output)
 }
 
 /// What one read of a query holds once its sessions are measured: every
@@ -479,10 +499,10 @@ impl Assembled {
     }
 
     /// The whole report, and the facts that map a role to its sessions.
-    fn into_view(self) -> Result<CostView> {
+    fn into_view(self, output: CostOutput) -> Result<CostView> {
         let (report, held) = {
             let view = self.view();
-            Render::new(&self, &view).report()
+            Render::new(&self, &view, output).report()
         };
         let Assembled {
             runs,

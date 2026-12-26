@@ -66,11 +66,14 @@
     and leaves it absent, and a named or environment table that cannot be read
     refuses.
     When a local T3 store exists, `arc run cost` checks
-    host-projected delegates on the change or thread read-only
-    (`authoritative: false`, `basis: "t3-projection"`). Any delegate whose
+    host-projected delegates on threads associated with the selected work
+    through recorded thread links or sessions (`authoritative: false`,
+    `basis: "t3-projection"`). A thread can span several changes. Any delegate whose
     child native session is neither bound by `RunBound` nor counted as a
     ledger participant adds zero to token or USD totals, appears in
-    `unmeasured_host_delegates` (omitted when empty) and text output with its
+    `unmeasured_host_delegates` (omitted when empty) with its
     exact `arc run bind <dispatch> --t3 <link>` hint, and qualifies
     `coverage.assignment` as incomplete (incrementing
-    `table.coverage.qualifications`). Outside T3 it emits nothing.
+    `table.coverage.qualifications`). The show command includes binding hints
+    in text. Git notes follow `arc guide cost-commits`. Outside T3 the
+    advisory is absent.

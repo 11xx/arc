@@ -12,7 +12,8 @@
 //! pushes the notes ref or adds it to a refspec.
 
 use super::cost::{
-    emit, read_cost, report_text, write_totals, Acting, Backends, CostView, TAPES_READER,
+    emit, read_cost, report_text, write_totals, Acting, Backends, CostOutput, CostView,
+    TAPES_READER,
 };
 use super::*;
 use crate::model::portable_cost_metadata;
@@ -1202,7 +1203,12 @@ fn view_of(ctx: &Ctx, commit: &str, located: &Located, cost: &CostView) -> Resul
 
 /// The view of any commit: the change's figures, or the answer that no
 /// change records it.
-fn commit_view(ctx: &Ctx, revision: &str, prices: Option<&std::path::Path>) -> Result<Value> {
+fn commit_view(
+    ctx: &Ctx,
+    revision: &str,
+    prices: Option<&std::path::Path>,
+    output: CostOutput,
+) -> Result<Value> {
     let changes = Changes::read(ctx)?;
     let target = resolve_target_commit(
         ctx,
@@ -1216,7 +1222,13 @@ fn commit_view(ctx: &Ctx, revision: &str, prices: Option<&std::path::Path>) -> R
     };
     let mut view = match locate_target(ctx, &changes, &target)? {
         Some(located) => {
-            let cost = read_cost(ctx, &located.state.change_id, prices, &Backends::default())?;
+            let cost = read_cost(
+                ctx,
+                &located.state.change_id,
+                prices,
+                &Backends::default(),
+                output,
+            )?;
             view_of(ctx, &commit, &located, &cost)?
         }
         None => json!({
@@ -1407,7 +1419,7 @@ pub fn show_commit_cost(
     prices: Option<&std::path::Path>,
     json: bool,
 ) -> Result<()> {
-    let view = commit_view(ctx, revision, prices)?;
+    let view = commit_view(ctx, revision, prices, CostOutput::show(json))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&view)?);
     } else {
@@ -1416,14 +1428,19 @@ pub fn show_commit_cost(
     Ok(())
 }
 
-/// A note's text may carry no path separator and no control character, the
-/// same bar retained cost facts pass for transport.
+/// Each note line must pass the transport check for retained cost facts.
+/// A refusal identifies the section and line number without quoting the line.
 fn check_portable(text: &str) -> Result<()> {
-    if text.lines().all(portable_cost_metadata) {
-        Ok(())
-    } else {
-        bail!("note text is not portable: a line carries a path separator or a control character")
+    let mut section = "commit";
+    for (index, line) in text.lines().enumerate() {
+        if matches!(line, "roles" | "cost" | "union" | "sessions" | "coverage") {
+            section = line;
+        }
+        if !portable_cost_metadata(line) {
+            bail!("note text is not portable: {section} line {} carries a path separator, tilde or control character", index + 1);
+        }
     }
+    Ok(())
 }
 
 /// What a note holds past its opening line, which names when it was read.
@@ -1490,7 +1507,7 @@ fn note_changes<'a>(
     outcomes: &mut BTreeMap<&'a str, Noted>,
 ) -> Result<()> {
     for (change_id, commits) in by_change {
-        let cost = read_cost(ctx, change_id, None, backends)?;
+        let cost = read_cost(ctx, change_id, None, backends, CostOutput::Note)?;
         let target = &targets[*change_id];
         for commit in commits {
             let job = &jobs[*commit];

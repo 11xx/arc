@@ -1604,7 +1604,7 @@ fn non_claude_bound_child_with_unknown_lineage_withholds_overlapping_totals() {
     assert!(lineage_unknown(&unknown_child));
     let members = [&parent, &unknown_child];
     assert!(!identity_groups(&members).is_empty());
-    let agg = aggregate(&members, &[], Figure::Usd);
+    let agg = aggregate(&members, &[], Figure::Usd, CostOutput::Json);
     assert_ne!(agg.status, "complete");
     assert!(agg.amount.is_none());
     assert!(

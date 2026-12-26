@@ -9,6 +9,8 @@
     zero. Measurement, assignment, and identity coverage are reported apart.
     Every quantity names its accounting basis. Incompatible harness or basis
     domains withhold the combined quantity and expose separate partitions.
+    Text separates the harness and basis with a space. JSON reasons use a
+    slash between them.
     Completeness is per category and is tapes' typed answer for the figure
     measured, never a count of its prose notes. A counter or disjoint
     category tapes qualifies is a known subtotal, with one fixed reason per

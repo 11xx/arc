@@ -189,6 +189,15 @@ pub(super) fn conventions(members: &[&SessionRow]) -> BTreeMap<String, Value> {
 
 /// Each quantity retains its measurement and assignment gaps independently.
 pub(super) fn totals(members: &[&SessionRow], withheld: &[String], scope: &str) -> Value {
+    totals_for(members, withheld, scope, CostOutput::Json)
+}
+
+pub(super) fn totals_for(
+    members: &[&SessionRow],
+    withheld: &[String],
+    scope: &str,
+    output: CostOutput,
+) -> Value {
     let keys: Vec<String> = members.iter().map(|row| row.key()).collect();
     let mut quantities = Vec::new();
     let harnesses: BTreeSet<&str> = members.iter().map(|row| row.harness.as_str()).collect();
@@ -211,7 +220,10 @@ pub(super) fn totals(members: &[&SessionRow], withheld: &[String], scope: &str) 
                 combined["reasons"] = json!([reason]);
                 quantities.push(combined);
             }
-            _ => quantities.push(quantity(combined, aggregate(members, withheld, figure))),
+            _ => quantities.push(quantity(
+                combined,
+                aggregate(members, withheld, figure, output),
+            )),
         }
         if domains.len() > 1 {
             for ((harness, basis), partition) in &domains {
@@ -219,7 +231,7 @@ pub(super) fn totals(members: &[&SessionRow], withheld: &[String], scope: &str) 
                 partition_base["partition"] = json!(true);
                 quantities.push(quantity(
                     partition_base,
-                    aggregate(partition, withheld, figure),
+                    aggregate(partition, withheld, figure, output),
                 ));
             }
         }
@@ -507,7 +519,12 @@ impl Aggregate {
     }
 }
 
-pub(super) fn aggregate(members: &[&SessionRow], withheld: &[String], figure: Figure) -> Aggregate {
+pub(super) fn aggregate(
+    members: &[&SessionRow],
+    withheld: &[String],
+    figure: Figure,
+    output: CostOutput,
+) -> Aggregate {
     if !withheld.is_empty() {
         return Aggregate::withheld(withheld.to_vec());
     }
@@ -522,11 +539,14 @@ pub(super) fn aggregate(members: &[&SessionRow], withheld: &[String], figure: Fi
     }
     let domains: Vec<Domain<'_>> = partitions(members, figure).into_keys().collect();
     if domains.len() > 1 {
+        let separator = if output == CostOutput::Json { "/" } else { " " };
         let names = domains
             .iter()
             .map(|(harness, basis)| {
                 let basis = basis.unwrap_or("unknown");
-                harness.map_or(basis.to_string(), |harness| format!("{harness}/{basis}"))
+                harness.map_or(basis.to_string(), |harness| {
+                    format!("{harness}{separator}{basis}")
+                })
             })
             .collect::<Vec<_>>();
         return Aggregate::withheld(vec![match figure {

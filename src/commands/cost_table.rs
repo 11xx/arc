@@ -161,7 +161,7 @@ fn partition_rows(label: &str, figure: &Value, priced: bool) -> Vec<Vec<String>>
                 .into_iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
-                .join("/");
+                .join(" ");
             let domain = if domain.is_empty() {
                 "basis unknown".to_string()
             } else {

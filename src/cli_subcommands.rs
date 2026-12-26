@@ -2600,10 +2600,11 @@ pub(super) enum CostCmd {
     /// quantity kind, accounting basis, status and reasons. A dollar figure
     /// is a harness-calculated estimate on the basis shown beside it, never
     /// a charge. It says the figures are shared by the change's commits, and
-    /// it carries no commit subject or change title. Its text must pass the
-    /// check retained cost facts pass for transport: a line with a path
-    /// separator or a control character is refused, so no path, session link
-    /// or raw error text reaches a note. Rerunning replaces each note with a
+    /// it carries no commit subject or change title. It counts unmeasured
+    /// T3 delegates without including binding instructions or thread links.
+    /// A path separator, tilde or control character fails the transport check
+    /// for retained cost facts. The refusal identifies the section and line
+    /// number without quoting the line. Rerunning replaces each note with a
     /// newer read. `--all` refreshes every commit that already holds an
     /// arc-cost note, wherever a newer read changes its text beyond its
     /// opening time, and leaves the others as they are; a noted commit no

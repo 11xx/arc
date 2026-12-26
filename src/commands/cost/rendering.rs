@@ -287,6 +287,7 @@ pub(super) fn counted(row: &SessionRow, keys: &[&WorkKey]) -> bool {
 /// work-item and session entries, and each entry renders on its own from
 /// the sessions, so a report can be written without holding every entry.
 pub(super) struct Render<'a> {
+    output: CostOutput,
     pub(super) selection: &'a Selection,
     runs: &'a Runs,
     pub(super) sessions: &'a [SessionRow],
@@ -302,9 +303,10 @@ pub(super) struct Render<'a> {
 }
 
 impl<'a> Render<'a> {
-    pub(super) fn new(assembled: &'a Assembled, view: &'a View<'a>) -> Self {
+    pub(super) fn new(assembled: &'a Assembled, view: &'a View<'a>, output: CostOutput) -> Self {
         let sessions = assembled.sessions.as_slice();
         Self {
+            output,
             selection: &assembled.selection,
             runs: &assembled.runs,
             sessions,
@@ -455,7 +457,7 @@ impl<'a> Render<'a> {
         let members = self.within(keys, take);
         let mut withheld = self.withheld_for(keys, scope);
         withheld.extend(self.shared_withheld(&members));
-        let mut figure = totals(&members.rows(), &withheld, scope);
+        let mut figure = totals_for(&members.rows(), &withheld, scope, self.output);
         if let Some(label) = label {
             for quantity in figure["quantities"].as_array_mut().into_iter().flatten() {
                 quantity[label] = json!(true);
@@ -679,9 +681,17 @@ impl<'a> Render<'a> {
                 gap["reason"].as_str().unwrap_or("membership unavailable")
             )
         }));
-        assignment_gaps.extend(unmeasured_host_delegate_lines(
-            self.unmeasured_host_delegates,
-        ));
+        let count = self.unmeasured_host_delegates.len();
+        if self.output == CostOutput::Note && count > 0 {
+            let noun = if count == 1 { "delegate" } else { "delegates" };
+            assignment_gaps.push(format!(
+                "{count} T3 {noun} unmeasured on associated threads (advisory)"
+            ));
+        } else {
+            assignment_gaps.extend(unmeasured_host_delegate_lines(
+                self.unmeasured_host_delegates,
+            ));
+        }
         let unavailable_sources: BTreeMap<String, &str> = sessions
             .iter()
             .filter_map(|row| match &row.measured.source {

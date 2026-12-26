@@ -3412,6 +3412,86 @@ fn a_reviewed_by_trailer_maps_to_the_participant_that_approved_and_an_unrecorded
 }
 
 #[test]
+fn a_note_names_both_accounting_domains_without_path_separators() {
+    let repo = Repo::new();
+    pi_recording(&repo, LEAD, &[0.2], false);
+    let claude = "11111111-1111-4111-8111-111111111111";
+    claude_recording(&repo, claude, 300);
+    let change = opened_change_id(&stdout(lead(&repo, &repo.root).args([
+        "begin",
+        "domains",
+        "--title",
+        "title/with/slashes",
+    ])));
+    let wt = repo.home.join(".worktrees/repo-domains");
+    repo.commit(&wt, "work.txt", "work", "feat: subject/with/slashes");
+    stdout(lead(&repo, &wt).args(["snapshot", &change]));
+    bind(
+        &repo,
+        &dispatch(&repo, "--change", &change),
+        "claude",
+        claude,
+    );
+    let commit = git_out(&wt, &["rev-parse", "HEAD"]);
+    let view = commit_view(&repo, &commit);
+    let reason = &quantity(&view["cost"]["union"], USD, None)["reasons"][0];
+    assert!(
+        reason
+            .as_str()
+            .unwrap()
+            .contains("claude/summed-requests, pi/summed-requests"),
+        "{reason}"
+    );
+
+    stdout(repo.arc(&repo.root).args(["run", "cost", "note", &commit]));
+    let note = note_of(&repo, &commit);
+    let domains = "incompatible accounting domains: claude summed-requests, pi summed-requests";
+    assert!(note.contains(domains), "{note}");
+    let table = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &change]));
+    assert!(table.contains("total claude summed-requests"), "{table}");
+    assert!(
+        !note.contains("title/") && !note.contains("subject/"),
+        "{note}"
+    );
+    let show = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "show", "--commit", &commit]),
+    );
+    assert!(
+        show.contains(domains) && show.contains("title/") && show.contains("subject/"),
+        "{show}"
+    );
+}
+
+#[test]
+fn a_note_refuses_a_path_in_a_shared_sessions_other_work_without_echoing_it() {
+    let repo = Repo::new();
+    pi_recording(&repo, LEAD, &[0.2], false);
+    let path = pi_recording(&repo, EXECUTOR, &[0.05], false);
+    let shipped = shipped_change(&repo, "private");
+    let private = path.to_str().unwrap();
+    bind(&repo, &dispatch(&repo, "--fork", private), "pi", EXECUTOR);
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "show", "--commit", &shipped.first]),
+        );
+    assert!(text.contains(private), "{text}");
+    let refusal = repo
+        .arc(&repo.root)
+        .args(["run", "cost", "note", &shipped.change])
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&refusal.get_output().stderr);
+    assert!(
+        error.contains("note text is not portable") && !error.contains(private),
+        "{error}"
+    );
+    assert!(git_out(&repo.root, &["notes", "--ref=arc-cost", "list"]).is_empty());
+    assert!(error.contains("sessions"), "{error}");
+}
+
+#[test]
 fn a_note_is_the_commit_view_as_text_and_reads_incomplete_until_a_refresh() {
     let repo = Repo::new();
     pi_recording(&repo, LEAD, &[0.2], false);
@@ -3838,6 +3918,29 @@ fn t3_unmeasured_host_delegates_qualify_cost_until_explicitly_bound() {
             .args(["run", "cost", "show", &change, "--detail"]),
     );
     assert!(detail_text.contains(&expected_qualifier), "{detail_text}");
+
+    let commit = git_out(&wt, &["rev-parse", "HEAD"]);
+    let show = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", "part-th")
+            .args(["run", "cost", "show", "--commit", &commit]),
+    );
+    assert!(show.contains(&expected_qualifier), "{show}");
+    stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", "part-th")
+            .args(["run", "cost", "note", &commit]),
+    );
+    let note = note_of(&repo, &commit);
+    assert!(
+        note.contains("1 T3 delegate unmeasured on associated threads (advisory)"),
+        "{note}"
+    );
+    for private in ["bind with", "arc run bind", "t3-thread:", "child-th"] {
+        assert!(!note.contains(private), "{note}");
+    }
 
     // Adding an unbound dispatch updates the bind hint to name that exact dispatch id.
     let child_dispatch = dispatch(&repo, "--change", &change);
