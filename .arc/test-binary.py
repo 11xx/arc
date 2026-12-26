@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Run exact invariant witnesses or an explicitly requested area suite.
+"""Run invariant witnesses, area suites or publication checks.
 
 Cargo builds both final and intermediate artifacts in this checkout's target
 directory, overriding shared directory settings. The harnesses receive a
 receipt naming the selected executable and its build. Preparation and
 invariants share a development build with unknown Git revision and state.
-Area and release runs use ordinary build metadata.
+Area, sandbox and release runs use ordinary build metadata.
 The checked-in list is the complete integration selection.
 """
 
@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -298,6 +299,17 @@ def write_checks(path, rows):
     return 0 if all(c["outcome"] == "pass" for c in checks) else 1
 
 
+def run_sandbox(arc):
+    """The pair fixture needs the debug-only load override and runs rustc without rustup's environment."""
+    if not arc.debug_assertions:
+        raise ValueError("the pair sandbox check requires an arc built with debug assertions")
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as scratch:
+        return subprocess.call([sys.executable, "-I", ROOT / "tests/cli/gate_pair.py",
+                                arc.path, Path(sysroot) / "bin/rustc"],
+                               env=dict(os.environ, TMPDIR=scratch))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -307,6 +319,7 @@ def main():
     area = sub.add_parser("area")
     area.add_argument("target", choices=["unit", "cli"])
     area.add_argument("module", help="exact module path, for example gate_raises or store::tests")
+    sub.add_parser("sandbox", help="exercise pair isolation outside the gate write domain")
     sub.add_parser("release")
     sub.add_parser("prepare", help="build the invariant artifacts without running tests")
     args = parser.parse_args()
@@ -321,6 +334,8 @@ def main():
         with (ROOT / ".arc/invariants.tsv").open() as file:
             return write_checks(args.checks, witnesses(file))
     binaries = artifacts(gate=args.mode == "invariants")
+    if args.mode == "sandbox":
+        return run_sandbox(binaries["arc"])
     env = harness_environment(os.environ, selection(binaries["arc"], binaries["arc"]))
     if args.mode == "invariants":
         with (ROOT / ".arc/invariants.tsv").open() as file:

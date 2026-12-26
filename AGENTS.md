@@ -45,7 +45,8 @@ preparation in `.arc/worktrees.toml`: arc runs it before the gate and times it
 apart, and the gate's 10 s budget judges the witnesses. A check joins it only as a witness of something
 that must never pass; a budget overrun is answered by the order of work in
 `arc guide gate-rounds`, with a larger budget last.
-Publication adds clippy, formatting, five release-artifact checks against
+`make publication` exercises the pair sandbox before running the publication
+gates. These add clippy, formatting, five release-artifact checks against
 the release-profile executable, and the whole remaining suite with
 `cargo test --locked`. A failure there is fixed, or the test removed, before
 the release. Run `cargo clippy --all-targets -- -D warnings` and `cargo fmt`
@@ -71,7 +72,7 @@ Before tagging a release:
    signed on the machine that holds it.
 2. `arc catchup` shows no outstanding review debt, or each remaining one is
    waived with a recorded reason.
-3. `arc publication --target master` passes at the release head before tagging.
+3. `make publication` passes at the release head before tagging.
 4. The guide, `--help`, and SCHEMAS agree with the behaviour being released.
 5. `[Unreleased]` is cut into a section headed with the version and date.
 6. The release head is tagged; the changelog projection measures from it.

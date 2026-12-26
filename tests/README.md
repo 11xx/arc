@@ -36,8 +36,8 @@ Slot warming, preparation and both invariant commands omit the Git stamp.
 Their development executable reports `build: unknown` because the same
 artifacts can serve several revisions. Cargo tracks source, included files
 and build inputs. Changing the witness list still changes test selection.
-Use these artifacts only for tests. Area runs, release checks and direct
-Cargo builds use ordinary Git metadata and preserve the watched index.
+Use these artifacts only for tests. Direct Cargo builds and the area, sandbox
+and release modes use ordinary Git metadata and preserve the watched index.
 Running an ordinary build in the same target restores the revision stamp.
 Switching back to preparation rebuilds the gate artifacts.
 
@@ -117,10 +117,19 @@ or a faulty variant; then demonstrate success. Add its full name and claim to
 the list. Replacements must establish the same boundary before a witness leaves
 it. A test's existence, cost or historical failure count does not make it required.
 
-Publication runs the invariant gate, clippy, formatting, the five exact tests in module `release`
-against the release-profile executable built from the checkout, and `cargo test --locked`.
-Run that artifact check with `python3 .arc/test-binary.py release`. A publication failure in
-the remaining tree is fixed, or the test removed, before the release.
+Run `make publication` from a clean checkout at the tip of local `master`.
+It first runs `python3 .arc/test-binary.py sandbox` to verify that `arc gates pair`
+gives project code read-only source, a private temporary directory and a clean
+environment. This check runs outside the gates because their Landlock write
+restrictions prevent Bubblewrap from setting up its user namespace.
+
+Arc then runs the invariant gate, clippy, formatting, the five exact tests in module
+`release` against the release-profile executable built from the checkout, and
+`cargo test --locked`. `make publication SKIP_GREEN=1` allows Arc to reuse a
+matching publication pass. The sandbox check always runs.
+Run the release-artifact check alone with `python3 .arc/test-binary.py release`.
+A publication failure in the remaining tree is fixed, or the test removed, before
+the release.
 
 Both harnesses enter through `src/harness_entry.rs` before their first test.
 It guards against a test run reaching, by accident, what it did not create: an

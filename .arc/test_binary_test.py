@@ -42,6 +42,42 @@ class RunnerClaims(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], ["/harness", "--exact", "area::witness", "--nocapture"])
         self.assertIs(run.call_args.kwargs["env"], env)
 
+    def test_sandbox_propagates_script_failure_and_removes_scratch(self):
+        """The script uses the selected debug binary, standalone compiler and private scratch."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "target").mkdir()
+            (root / "tests/cli").mkdir(parents=True)
+            (root / "tests/cli/gate_pair.py").write_text("""
+import os, sys
+from pathlib import Path
+assert sys.argv[1:] == ["/selected/arc", "/toolchain/bin/rustc"]
+assert not any(name.startswith("GIT_") for name in os.environ)
+scratch = Path(os.environ["TMPDIR"])
+assert scratch.parent == Path(__file__).parents[2] / "target" and not any(scratch.iterdir())
+(scratch / "marker").touch()
+sys.exit(7)
+""")
+            binaries = {"arc": runner.Artifact("/selected/arc", True)}
+            with patch.object(runner, "ROOT", root), patch.object(runner.os, "chdir"), \
+                    patch.object(sys, "argv", ["runner", "sandbox"]), \
+                    patch.dict(os.environ, {"GIT_TRACE": "1"}), \
+                    patch.object(runner, "artifacts", return_value=binaries), \
+                    patch.object(runner.subprocess, "check_output", return_value="/toolchain\n"):
+                self.assertEqual(runner.main(), 7)
+            self.assertFalse(any((root / "target").iterdir()))
+
+    def test_sandbox_refuses_without_debug_assertions_before_launch(self):
+        """Host load must never stand in for the fixture's debug-only load override."""
+        binaries = {"arc": runner.Artifact("/selected/arc", False)}
+        with patch.object(sys, "argv", ["runner", "sandbox"]), patch.dict(os.environ), \
+                patch.object(runner.os, "chdir"), \
+                patch.object(runner, "artifacts", return_value=binaries), \
+                patch.object(runner.subprocess, "call") as launch:
+            with self.assertRaisesRegex(ValueError, "debug assertions"):
+                runner.main()
+            launch.assert_not_called()
+
     def test_zero_or_ignored_execution_refuses(self):
         """Claim: success requires one executed witness; rejects empty or ignored runs."""
         for output in ["0 passed; 0 failed; 0 ignored;", "0 passed; 0 failed; 1 ignored;"]:
