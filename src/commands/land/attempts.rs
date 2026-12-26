@@ -678,9 +678,11 @@ pub(super) fn calculate(
             layers.push(preview::Layer::read(cwd, member, &tip, &landed, identical)?);
         }
         if requires_identity && !identical {
+            let detail = replay_difference(cwd, &member.base, &member.head, &tip, &landed)
+                .unwrap_or_default();
             return refuse(
                 crate::blockers::Blocker::NoValidApproval.exit_code(),
-                format!("{}'s composed replay changed its reviewed edit (replayed-unread); land with --debt <why> or record and review a rebased patchset", member.change_id),
+                format!("{}'s composed replay differs from its reviewed edit (replayed-unread){detail}; land with --debt <why> or record and review a rebased patchset", member.change_id),
             );
         }
         composed.push(landing::ComposedMember {
@@ -694,9 +696,67 @@ pub(super) fn calculate(
     Ok(Ok(tip))
 }
 
-/// The checkout a composed attempt gates in: a leased slot when the
-/// repository declares `[slots]`, otherwise a worktree of its own under the
-/// worktrees directory. Either is released or removed when it drops.
+/// Diagnostic only. A failed explanation cannot change a refusal or its exit code.
+fn replay_difference(
+    cwd: &Path,
+    base: &str,
+    head: &str,
+    parent: &str,
+    landed: &str,
+) -> Result<String> {
+    let original = gitio::raw_tree_diff_between(cwd, base, head)?;
+    let replay = gitio::raw_tree_diff_between(cwd, parent, landed)?;
+    let mut paths = BTreeMap::new();
+    for entry in &original {
+        paths.insert(&entry.path, (Some(entry), None));
+    }
+    for entry in &replay {
+        paths.entry(&entry.path).or_default().1 = Some(entry);
+    }
+    paths.retain(|_, (before, after)| before != after);
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let mut shown = Vec::new();
+    for (path, entries) in paths.iter().take(3) {
+        let mut label = format!("\"{}\"", path.escape_ascii());
+        if let (Some(before), Some(after)) = entries {
+            if before.old_mode == after.old_mode
+                && before.new_mode == after.new_mode
+                && edited_lines(cwd, before)
+                    .is_some_and(|lines| Some(lines) == edited_lines(cwd, after))
+            {
+                label.push_str(" (edit moved or its context changed)");
+            }
+        }
+        shown.push(label);
+    }
+    let mut detail = format!(" on {}", shown.join(", "));
+    if paths.len() > shown.len() {
+        detail.push_str(&format!(" and {} more", paths.len() - shown.len()));
+    }
+    Ok(detail)
+}
+
+/// Keep the signed lines and missing-newline markers, ignoring hunk positions
+/// and headings. Binary diffs and changes without text hunks give no proof.
+fn edited_lines(cwd: &Path, entry: &gitio::RawTreeDiffEntry) -> Option<Vec<u8>> {
+    if !entry.old_mode.starts_with("100") || !entry.new_mode.starts_with("100") {
+        return None;
+    }
+    let diff = gitio::diff_blobs_u0(cwd, &entry.old_oid, &entry.new_oid).ok()?;
+    let lines: Vec<u8> = diff
+        .split_inclusive(|b| *b == b'\n')
+        .skip_while(|line| !line.starts_with(b"@@ "))
+        .filter(|line| !line.starts_with(b"@@ "))
+        .flatten()
+        .copied()
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// An attempt owns its gate checkout. Drop releases a leased slot or
+/// removes a disposable worktree.
 pub(super) enum GateCheckout {
     Slot(crate::slots::HeldSlot, std::path::PathBuf),
     Scratch(super::super::gatekeeping::ScratchWorktree),
@@ -737,7 +797,7 @@ pub(super) fn gate_checkout(
     if let Some(declaration) = crate::warm_worktree::slot_declaration(&toplevel, true)? {
         let pool = crate::slots::Pool::declared(&ctx.cwd, &declaration)?;
         let branch = format!("landing/{attempt}");
-        let leased = crate::slots::lease(
+        let leased = match crate::slots::lease(
             &ctx.cwd,
             pool,
             &declaration,
@@ -749,7 +809,13 @@ pub(super) fn gate_checkout(
                 actor: Some(&ctx.actor),
                 session: ctx.session.as_deref(),
             },
-        )?;
+        ) {
+            Ok(leased) => leased,
+            Err(error) if error.is::<crate::slots::Exhausted>() => {
+                return scratch_checkout(ctx, attempt, commit, true);
+            }
+            Err(error) => return Err(error),
+        };
         let path = crate::config::resolved(&leased.path);
         let states = store.readable_states()?;
         let open_change = states
@@ -765,9 +831,26 @@ pub(super) fn gate_checkout(
         println!("slot: {} at {}", held.name, held.path.display());
         return Ok(GateCheckout::Slot(held, ctx.cwd.clone()));
     }
+    scratch_checkout(ctx, attempt, commit, false)
+}
+
+fn scratch_checkout(
+    ctx: &Ctx,
+    attempt: &str,
+    commit: &str,
+    exhausted: bool,
+) -> Result<GateCheckout> {
     let path = super::super::lifecycle::worktree_path_for(&ctx.cwd, &format!("landing-{attempt}"))?;
+    if exhausted {
+        println!(
+            "no free slot. Gates run in a disposable worktree that builds cold at {}",
+            path.display()
+        );
+    }
     Ok(GateCheckout::Scratch(
-        super::super::gatekeeping::ScratchWorktree::create(&ctx.cwd, path, commit)?,
+        super::super::gatekeeping::ScratchWorktree::create_for_landing(
+            &ctx.cwd, path, commit, attempt,
+        )?,
     ))
 }
 

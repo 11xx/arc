@@ -42,9 +42,13 @@
   carry if the replay preserves the edit. Execution compares the original
   and landed edits using the identity test in `arc guide repair`. An
   identical edit carries the approval as `replayed-identical`. If the edit
-  changes, Arc refuses (exit 3) even if Git found no conflict. A provisional
-  or external approval alone cannot carry. If a member relies on final-round
-  triage, rebase it and triage the new range before landing on a new parent.
+  changes, Arc refuses (exit 3) even if Git found no conflict. The refusal
+  lists up to three differing paths in byte order and counts the rest.
+  Matching added and removed lines can still have a different position
+  or context. The refusal identifies those paths when text hunks establish
+  the match. A provisional or external approval alone cannot carry. If a
+  member relies on final-round triage, rebase it and triage the new range
+  before landing on a new parent.
 
   Explicit `--debt` selects `replayed-unread` for an approved replay onto
   a different parent even if the edit is identical. Completion records the
@@ -101,11 +105,14 @@
   a gate two members declare differently, `binds` included, or one the top
   head does not declare the same way, refuses. A composed landing runs every member's
   gates at the composed head, recorded on its last member. They run in a
-  checkout the attempt owns: a slot it leases when the repository declares
-  `[slots]`, else a worktree of its own under the worktrees directory. The
-  slot is released, or the worktree removed, once the gates have run; a
-  lease the attempt still holds names it, and recovering or abandoning the
-  attempt frees it, its checkout left detached. Reuse
+  checkout the attempt owns. Arc leases a slot when the repository declares
+  `[slots]` and one is available. With no pool or an exhausted pool, gates
+  run in a disposable worktree under the worktrees directory. On exhaustion
+  Arc prints its path and warns of a cold build. Exhaustion requires every
+  slot to be readable and leased or in use. An unreadable slot in a pool
+  with no available slot makes Arc refuse with the slot table. Other lease
+  errors also stop the attempt. Arc releases the slot or removes the
+  disposable worktree once the gates have run. Reuse
   follows each gate's binding: a tree-bound pass by tree, a commit-bound
   pass only at the gated head's own commit. A failed gate abandons the
   attempt, closes nothing and drops the pin.
@@ -170,10 +177,13 @@
   moved; anything else it reports as movement arc did not authorize, and
   closes nothing. Run again, it changes nothing. `arc land --abandon
   <attempt> --reason <why>` abandons an attempt whose target arc did not
-  move. Once the attempt is finished, either frees each slot leased to it,
-  leaving the checkout detached where it stands, and touches no other
-  lease; a slot still in use or left dirty keeps its lease, and arc prints
-  the `arc slots release` to run once it is resolved.
+  move. Once the attempt is finished, either command removes its detached
+  disposable worktree after the owning process exits. A checkout preserved
+  for inspection after preparation changes source stays in place. Either
+  command frees each slot leased to the attempt, leaving the checkout
+  detached where it stands, and touches no other lease. A slot still in use
+  or left dirty keeps its lease, and arc prints the `arc slots release` to
+  run once it is resolved.
 
   For cross-repository `lands-with`, `<project>::<change>` landings, and
   commit correspondence, see `arc guide change-landing-cross-repo`.

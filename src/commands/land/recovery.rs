@@ -92,14 +92,21 @@ pub(super) fn attempt_locks(
     Ok(locks)
 }
 
+fn release_checkout(ctx: &Ctx, attempt: &str) {
+    super::super::slots::release_landing_slots(ctx, attempt);
+    if let Err(error) = super::super::gatekeeping::remove_landing_scratch(&ctx.cwd, attempt) {
+        eprintln!("warning: cannot clean up landing {attempt} scratch worktree ({error:#})");
+    }
+}
+
 /// `arc land --recover <attempt>`: publish a saved, authorized completion
 /// whose applied ref exists, abandon an attempt that never moved the target,
 /// and report anything else without closing anything. A finished attempt
-/// frees the slot it leased to gate in.
+/// releases its gate checkout.
 pub(super) fn recover(ctx: &Ctx, attempt: &str) -> Result<i32> {
     let code = finish_attempt(ctx, attempt)?;
     if code == 0 {
-        super::super::slots::release_landing_slots(ctx, attempt);
+        release_checkout(ctx, attempt);
     }
     Ok(code)
 }
@@ -203,6 +210,6 @@ pub(super) fn abandon_command(ctx: &Ctx, attempt: &str, reason: &str) -> Result<
     }
     abandon_locked(ctx, &store, attempt, reason)?;
     drop(locks);
-    super::super::slots::release_landing_slots(ctx, attempt);
+    release_checkout(ctx, attempt);
     Ok(0)
 }

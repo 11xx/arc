@@ -4,6 +4,7 @@
 use crate::common::*;
 use serde_json::{json, Value};
 
+mod batch;
 mod preview;
 
 /// A repository declaring one gate every change passes.

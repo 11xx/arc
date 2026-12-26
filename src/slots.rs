@@ -1536,6 +1536,18 @@ pub struct Leased {
     _use: UseLease,
 }
 
+/// Every slot was accounted for, and none was available.
+#[derive(Debug)]
+pub(crate) struct Exhausted(String);
+
+impl std::fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Exhausted {}
+
 /// Lease the best-ranked free slot whose use lock is free. A slot whose
 /// state cannot be read is never handed out; an exhausted pool refuses with
 /// its table.
@@ -1548,14 +1560,25 @@ pub fn lease(
     let identity = identity(&gitio::toplevel(cwd)?, declaration)?;
     match select(cwd, pool, declaration, request, &identity, |_, _| true)? {
         Selected::Leased(leased) => Ok(leased),
-        Selected::None { pool, table, .. } => bail!(
-            "no free slot in the pool at {} (size {}):\n  {}\n\
-             inspect it with `arc slots status`; free a lease whose holder is gone with \
-             `arc slots release <slot> --token <token>`, or begin with --worktree",
-            pool.root.display(),
-            pool.size,
-            table.join("\n  ")
-        ),
+        Selected::None {
+            pool,
+            table,
+            unreadable,
+            ..
+        } => {
+            let message = format!(
+                "no free slot in the pool at {} (size {}):\n  {}\n\
+                 inspect it with `arc slots status`; free a lease whose holder is gone with \
+                 `arc slots release <slot> --token <token>`, or begin with --worktree",
+                pool.root.display(),
+                pool.size,
+                table.join("\n  ")
+            );
+            if unreadable {
+                bail!(message);
+            }
+            Err(Exhausted(message).into())
+        }
     }
 }
 
@@ -1578,6 +1601,7 @@ pub enum Selected {
         pool: Pool,
         table: Vec<String>,
         passed_over: usize,
+        unreadable: bool,
     },
 }
 
@@ -1681,6 +1705,7 @@ pub fn select(
             let mut candidates = Vec::new();
             let mut table = Vec::new();
             let mut passed_over = 0;
+            let mut unreadable = false;
             let mut warming = Vec::new();
             for name in pool.names() {
                 match pool.read(&name) {
@@ -1715,7 +1740,10 @@ pub fn select(
                         }
                         table.push(describe(&state, busy.contains(&name)));
                     }
-                    Err(error) => table.push(format!("{name}  unreadable: {error:#}")),
+                    Err(error) => {
+                        unreadable = true;
+                        table.push(format!("{name}  unreadable: {error:#}"));
+                    }
                 }
             }
             candidates.sort_by_key(|(rank, _)| *rank);
@@ -1749,6 +1777,7 @@ pub fn select(
                     pool,
                     table,
                     passed_over,
+                    unreadable,
                 });
             };
             let token = crate::ids::new_identifier();

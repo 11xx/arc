@@ -46,7 +46,9 @@ SLOTS
   holds exclusive use does begin wait. It watches pool changes without the
   pool lock for up to 3 s total, then ranks and checks availability again.
   Active changes and landing attempts never yield to begin. Exhaustion
-  refuses with the slot table. Retry after a warm finishes or use --worktree.
+  makes begin refuse with the slot table. Retry after a warm finishes or
+  use --worktree. For the disposable gate checkout on pool exhaustion
+  during `arc land --together`, see `arc guide change-landing`.
 
   Before creating the branch, a slot begin with a path-stable preparation
   command reserves its shared cache. This separate wait lasts up to 3 s,

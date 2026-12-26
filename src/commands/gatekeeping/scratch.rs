@@ -9,10 +9,13 @@ pub(in crate::commands) struct ScratchWorktree {
     repo: PathBuf,
     pub(in crate::commands) path: PathBuf,
     preserve: bool,
+    landing: Option<std::fs::File>,
     pub(in crate::commands) preparation_ms: u64,
     pub(in crate::commands) preparation_interval: Option<(u64, u64)>,
     pub(in crate::commands) hook_interval: Option<(u64, u64)>,
 }
+
+const LANDING_OWNER: &str = "arc-scratch-landing";
 
 pub(super) const SCRATCH_WORKTREE_OWNER_FILE: &str = "arc-scratch-owner";
 
@@ -37,17 +40,36 @@ pub(super) fn scratch_worktree_owned(repo: &Path, path: &Path) -> bool {
 
 impl ScratchWorktree {
     pub(in crate::commands) fn create(repo: &Path, path: PathBuf, revision: &str) -> Result<Self> {
-        let mut scratch = Self::create_for_probe(repo, path, revision)?;
+        Self::create_for_probe(repo, path, revision)?.prepare()
+    }
+
+    pub(in crate::commands) fn create_for_landing(
+        repo: &Path,
+        path: PathBuf,
+        revision: &str,
+        attempt: &str,
+    ) -> Result<Self> {
+        let mut scratch = Self::allocate(repo, path, revision)?;
+        let admin = gitio::worktree_admin_dir(&scratch.path)?;
+        let mut owner = std::fs::File::create_new(admin.join(LANDING_OWNER))?;
+        owner.try_lock()?;
+        owner.write_all(attempt.as_bytes())?;
+        scratch.landing = Some(owner);
+        scratch.hook_interval = gitio::populate_checkout_timed(&scratch.path)?;
+        scratch.prepare()
+    }
+
+    fn prepare(mut self) -> Result<Self> {
         let preparing = Instant::now();
         let prep_start = crate::verification_timing::monotonic_ns();
-        if let Err(error) = crate::warm_worktree::prepare(&scratch.path) {
-            scratch.preserve = error.is::<crate::warm_worktree::SourceMutation>();
+        if let Err(error) = crate::warm_worktree::prepare(&self.path) {
+            self.preserve = error.is::<crate::warm_worktree::SourceMutation>();
             return Err(error);
         }
         let prep_end = crate::verification_timing::monotonic_ns();
-        scratch.preparation_ms = preparing.elapsed().as_millis() as u64;
-        scratch.preparation_interval = prep_start.zip(prep_end).filter(|(start, end)| end >= start);
-        Ok(scratch)
+        self.preparation_ms = preparing.elapsed().as_millis() as u64;
+        self.preparation_interval = prep_start.zip(prep_end).filter(|(start, end)| end >= start);
+        Ok(self)
     }
 
     /// Environment probes observe source without running build preparation.
@@ -56,18 +78,25 @@ impl ScratchWorktree {
         path: PathBuf,
         revision: &str,
     ) -> Result<Self> {
-        let hook_interval = Self::populate(repo, &path, revision)?;
+        let mut scratch = Self::allocate(repo, path, revision)?;
+        scratch.hook_interval = gitio::populate_checkout_timed(&scratch.path)?;
+        Ok(scratch)
+    }
+
+    fn allocate(repo: &Path, path: PathBuf, revision: &str) -> Result<Self> {
+        Self::register(repo, &path, revision)?;
         Ok(Self {
             repo: repo.to_path_buf(),
             path,
             preserve: false,
+            landing: None,
             preparation_ms: 0,
             preparation_interval: None,
-            hook_interval,
+            hook_interval: None,
         })
     }
 
-    fn populate(repo: &Path, path: &Path, revision: &str) -> Result<Option<(u64, u64)>> {
+    fn register(repo: &Path, path: &Path, revision: &str) -> Result<()> {
         let display = path.display().to_string();
         let repository = gitio::primary_worktree(repo).unwrap_or_else(|_| repo.to_path_buf());
         if let Some(prefix) = config::excluded_by_sandbox(&repository, path)? {
@@ -130,14 +159,46 @@ impl ScratchWorktree {
                 format!("cannot record scratch ownership in {}", admin.display())
             });
         }
-        match gitio::populate_checkout_timed(path) {
-            Ok(hook_interval) => Ok(hook_interval),
-            Err(error) => {
-                let _ = gitio::git(repo, &["worktree", "remove", "--force", &display]);
-                Err(error)
-            }
+        Ok(())
+    }
+}
+
+/// Recovery can run from a different checkout. Only the registered, detached
+/// scratch bearing this attempt's marker is disposable, after its owner exits.
+pub(in crate::commands) fn remove_landing_scratch(repo: &Path, attempt: &str) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let suffix = format!("-landing-{attempt}");
+    for entry in gitio::worktree_inventory(repo)? {
+        let path = &entry.path;
+        if entry.branch.is_some()
+            || entry.bare
+            || entry.prunable
+            || !path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(suffix.as_bytes())
+            || !scratch_worktree_owned(repo, path)
+        {
+            continue;
+        }
+        let admin = gitio::worktree_admin_dir(path)?;
+        let mut owner = std::fs::File::open(admin.join(LANDING_OWNER))?;
+        owner
+            .try_lock()
+            .with_context(|| format!("scratch worktree {} in use", path.display()))?;
+        let mut recorded = String::new();
+        owner.read_to_string(&mut recorded)?;
+        if recorded != attempt {
+            continue;
+        }
+        let dir = open_dir_nofollow(&admin)?;
+        let _head = acquire_admin_head_lock(dir.as_raw_fd())?;
+        if verify_admin_detached_and_gitdir(dir.as_raw_fd(), &admin, path)? {
+            gitio::remove_worktree(repo, path, true)?;
         }
     }
+    Ok(())
 }
 
 impl status::EvaluationCheckout for ScratchWorktree {
@@ -149,6 +210,11 @@ impl status::EvaluationCheckout for ScratchWorktree {
 impl Drop for ScratchWorktree {
     fn drop(&mut self) {
         if self.preserve {
+            if let Some(owner) = &self.landing {
+                if let Err(error) = owner.set_len(0) {
+                    eprintln!("warning: cannot clear landing scratch marker ({error})");
+                }
+            }
             return;
         }
         let display = self.path.display().to_string();
